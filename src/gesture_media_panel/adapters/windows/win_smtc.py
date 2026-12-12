@@ -8,6 +8,7 @@ import importlib
 import inspect
 import logging
 import math
+import re
 import threading
 import time
 from collections.abc import Callable, Coroutine
@@ -15,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from gesture_media_panel.domain.events import SeekScrubPhase
-from gesture_media_panel.domain.models import NowPlayingTrack
+from gesture_media_panel.domain.models import MediaCommand, NowPlayingTrack
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,125 @@ _PLAYBACK_STATUS_INT_MAP: dict[int, str] = {
     5: "PAUSED",  # Paused
 }
 
+_SMTC_SUPPORTED_COMMANDS: frozenset[MediaCommand] = frozenset(
+    {
+        MediaCommand.PLAY_PAUSE,
+        MediaCommand.NEXT_TRACK,
+        MediaCommand.PREV_TRACK,
+    }
+)
+
+_BROWSER_APP_SUBSTRINGS: tuple[str, ...] = (
+    "opera",
+    "chrome",
+    "chromium",
+    "msedge",
+    "edge",
+    "brave",
+    "vivaldi",
+    "firefox",
+    "waterfox",
+)
+
+_BROWSER_APP_EXACT_TOKENS: frozenset[str] = frozenset(
+    {
+        "arc",
+        "arcbrowser",
+        "zen",
+        "zenbrowser",
+    }
+)
+
+_TARGET_APP_ALIASES: dict[str, tuple[str, ...]] = {
+    "msedge": ("edge",),
+    "edge": ("msedge",),
+    "operagx": ("opera",),
+    "opera": ("operagx",),
+}
+
+
+def is_browser_app_id(app_id: str) -> bool:
+    """Return True if a Windows AUMID or process name matches a known web browser."""
+    raw = (app_id or "").strip().lower()
+    if not raw:
+        return False
+    if raw.endswith(".exe"):
+        raw = raw[:-4]
+    norm = re.sub(r"[^a-z0-9]+", "", raw)
+    if not norm:
+        return False
+    if any(browser in norm for browser in _BROWSER_APP_SUBSTRINGS):
+        return True
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", raw) if tok]
+    return any(tok in _BROWSER_APP_EXACT_TOKENS for tok in tokens)
+
+
+def _session_matches_target(aumid: str, target_app: str) -> bool:
+    """Return True if an SMTC session AUMID matches the requested target_app."""
+    raw_target = (target_app or "").strip().lower()
+    if raw_target.endswith(".exe"):
+        raw_target = raw_target[:-4]
+    stem = re.sub(r"[^a-z0-9]+", "", raw_target)
+    if not stem:
+        return False
+
+    norm_aumid = re.sub(r"[^a-z0-9]+", "", (aumid or "").lower())
+    if not norm_aumid:
+        return False
+
+    candidates = (stem, *_TARGET_APP_ALIASES.get(stem, ()))
+    return any(candidate in norm_aumid for candidate in candidates)
+
+
+def _select_session(manager: Any, target_app: str = "master") -> Any | None:
+    """Select the SMTC session for ``target_app``, or None when an explicit target is absent."""
+    if manager is None:
+        return None
+
+    normalized_target = (target_app or "").strip().lower()
+    if normalized_target in ("", "master"):
+        return manager.get_current_session()
+
+    sessions: list[Any] = []
+    get_sessions = getattr(manager, "get_sessions", None)
+    if callable(get_sessions):
+        raw_sessions = get_sessions()
+        if raw_sessions is not None:
+            sessions = list(raw_sessions)
+    else:
+        current = manager.get_current_session()
+        if current is not None:
+            sessions = [current]
+
+    matches: list[Any] = []
+    for session in sessions:
+        if session is None:
+            continue
+        aumid = str(getattr(session, "source_app_user_model_id", "") or "")
+        if _session_matches_target(aumid, target_app):
+            matches.append(session)
+
+    if not matches:
+        return None
+
+    if len(matches) == 1:
+        return matches[0]
+
+    for session in matches:
+        try:
+            playback_info = session.get_playback_info()
+            raw_status = (
+                getattr(playback_info, "playback_status", None)
+                if playback_info is not None
+                else None
+            )
+            if map_smtc_playback_status(raw_status) == "PLAYING":
+                return session
+        except Exception:  # noqa: BLE001
+            continue
+
+    return matches[0]
+
 
 def map_smtc_playback_status(raw_status: Any) -> str:
     """Normalize a WinRT SMTC playback status value to PLAYING | PAUSED | STOPPED | UNKNOWN."""
@@ -67,6 +187,8 @@ def map_smtc_playback_status(raw_status: Any) -> str:
 
 
 def _default_winrt_loader() -> Any:
+    importlib.import_module("winrt.windows.foundation")
+    importlib.import_module("winrt.windows.foundation.collections")
     return importlib.import_module("winrt.windows.media.control")
 
 
@@ -107,7 +229,7 @@ def _timespan_to_ticks(value: Any) -> int | None:
 
 
 class NullNowPlayingProvider:
-    """Silent no-op NowPlayingProvider / SeekController used when winrt SMTC is unavailable."""
+    """Silent no-op NowPlayingProvider / SeekController / MediaController fallback."""
 
     @property
     def is_available(self) -> bool:
@@ -116,16 +238,39 @@ class NullNowPlayingProvider:
     def get_now_playing(self) -> NowPlayingTrack:
         return UNAVAILABLE_TRACK
 
+    def get_active_session_app_id(self, *, timeout_s: float | None = None) -> str | None:
+        del timeout_s
+        return None
+
+    def supports(self, command: MediaCommand) -> bool:
+        del command
+        return False
+
+    def send_command(self, command: MediaCommand, *, target_app: str = "master") -> bool:
+        del command, target_app
+        return False
+
     def seek_relative(self, delta_seconds: float, *, target_app: str = "master") -> bool:
         del delta_seconds, target_app
         return False
 
-    def read_seek_anchor(self, timeout_s: float | None = None) -> tuple[int, int, int] | None:
-        del timeout_s
+    def read_seek_anchor(
+        self,
+        timeout_s: float | None = None,
+        *,
+        target_app: str = "master",
+    ) -> tuple[int, int, int] | None:
+        del timeout_s, target_app
         return None
 
-    def seek_absolute_ticks(self, target_ticks: int, timeout_s: float | None = None) -> bool:
-        del target_ticks, timeout_s
+    def seek_absolute_ticks(
+        self,
+        target_ticks: int,
+        timeout_s: float | None = None,
+        *,
+        target_app: str = "master",
+    ) -> bool:
+        del target_ticks, timeout_s, target_app
         return False
 
 
@@ -189,8 +334,85 @@ class WinSMTCProvider:
     def is_available(self) -> bool:
         return self._available
 
+    def get_active_session_app_id(self, *, timeout_s: float | None = None) -> str | None:
+        """Return the AUMID of the current OS SMTC session, or None when unavailable."""
+        if not self.is_available or self._session_manager_cls is None:
+            return None
+
+        effective_timeout = (
+            self._seek_timeout_s if timeout_s is None else max(0.01, float(timeout_s))
+        )
+        try:
+            return _run_coroutine_sync(
+                self._get_active_session_app_id_async(),
+                timeout_s=effective_timeout,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("WinSMTCProvider.get_active_session_app_id failed: %s", exc)
+            return None
+
+    async def _get_active_session_app_id_async(self) -> str | None:
+        assert self._session_manager_cls is not None
+        manager = await _await_if_needed(self._session_manager_cls.request_async())
+        if manager is None:
+            return None
+
+        session = manager.get_current_session()
+        if session is None:
+            return None
+
+        app_id = str(getattr(session, "source_app_user_model_id", "") or "").strip()
+        return app_id or None
+
+    def supports(self, command: MediaCommand) -> bool:
+        """Return True for SMTC transport commands when WinRT SMTC is available."""
+        return self.is_available and command in _SMTC_SUPPORTED_COMMANDS
+
+    def send_command(self, command: MediaCommand, *, target_app: str = "master") -> bool:
+        """Dispatch a transport command (PLAY_PAUSE/NEXT_TRACK/PREV_TRACK) to the target session."""
+        if not self.supports(command) or self._session_manager_cls is None:
+            return False
+
+        try:
+            return bool(
+                _run_coroutine_sync(
+                    self._send_command_async(command, target_app=target_app),
+                    timeout_s=self._seek_timeout_s,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "WinSMTCProvider.send_command(%s, target=%s) failed: %s",
+                command.value,
+                target_app,
+                exc,
+            )
+            return False
+
+    async def _send_command_async(
+        self,
+        command: MediaCommand,
+        *,
+        target_app: str = "master",
+    ) -> bool:
+        assert self._session_manager_cls is not None
+        manager = await _await_if_needed(self._session_manager_cls.request_async())
+        session = _select_session(manager, target_app)
+        if session is None:
+            return False
+
+        if command == MediaCommand.PLAY_PAUSE:
+            result = await _await_if_needed(session.try_toggle_play_pause_async())
+        elif command == MediaCommand.NEXT_TRACK:
+            result = await _await_if_needed(session.try_skip_next_async())
+        elif command == MediaCommand.PREV_TRACK:
+            result = await _await_if_needed(session.try_skip_previous_async())
+        else:
+            return False
+        return bool(result)
+
     def seek_relative(self, delta_seconds: float, *, target_app: str = "master") -> bool:
-        """Seek the active SMTC media session relatively by delta_seconds."""
+        """Seek the matching SMTC media session relatively by delta_seconds."""
         if (
             not self.is_available
             or self._session_manager_cls is None
@@ -202,7 +424,7 @@ class WinSMTCProvider:
         try:
             return bool(
                 _run_coroutine_sync(
-                    self._seek_relative_async(delta_seconds),
+                    self._seek_relative_async(delta_seconds, target_app=target_app),
                     timeout_s=self._seek_timeout_s,
                 )
             )
@@ -245,8 +467,13 @@ class WinSMTCProvider:
 
         return (position_ticks, min_ticks, max_ticks)
 
-    def read_seek_anchor(self, timeout_s: float | None = None) -> tuple[int, int, int] | None:
-        """Read (position_ticks, min_ticks, max_ticks) from the active SMTC session."""
+    def read_seek_anchor(
+        self,
+        timeout_s: float | None = None,
+        *,
+        target_app: str = "master",
+    ) -> tuple[int, int, int] | None:
+        """Read (position_ticks, min_ticks, max_ticks) from the matching SMTC session."""
         if not self.is_available or self._session_manager_cls is None:
             return None
 
@@ -255,27 +482,38 @@ class WinSMTCProvider:
         )
         try:
             return _run_coroutine_sync(
-                self._read_seek_anchor_async(),
+                self._read_seek_anchor_async(target_app=target_app),
                 timeout_s=effective_timeout,
             )
         except Exception as exc:  # noqa: BLE001
-            logger.debug("WinSMTCProvider.read_seek_anchor failed: %s", exc)
+            logger.debug(
+                "WinSMTCProvider.read_seek_anchor(target=%s) failed: %s",
+                target_app,
+                exc,
+            )
             return None
 
-    async def _read_seek_anchor_async(self) -> tuple[int, int, int] | None:
+    async def _read_seek_anchor_async(
+        self,
+        *,
+        target_app: str = "master",
+    ) -> tuple[int, int, int] | None:
         assert self._session_manager_cls is not None
         manager = await _await_if_needed(self._session_manager_cls.request_async())
-        if manager is None:
-            return None
-
-        session = manager.get_current_session()
+        session = _select_session(manager, target_app)
         if session is None:
             return None
 
         return self._extract_timeline_ticks(session)
 
-    def seek_absolute_ticks(self, target_ticks: int, timeout_s: float | None = None) -> bool:
-        """Seek the active SMTC session to an absolute 100-ns tick timestamp."""
+    def seek_absolute_ticks(
+        self,
+        target_ticks: int,
+        timeout_s: float | None = None,
+        *,
+        target_app: str = "master",
+    ) -> bool:
+        """Seek the matching SMTC session to an absolute 100-ns tick timestamp."""
         if not self.is_available or self._session_manager_cls is None:
             return False
 
@@ -285,21 +523,28 @@ class WinSMTCProvider:
         try:
             return bool(
                 _run_coroutine_sync(
-                    self._seek_absolute_ticks_async(int(target_ticks)),
+                    self._seek_absolute_ticks_async(int(target_ticks), target_app=target_app),
                     timeout_s=effective_timeout,
                 )
             )
         except Exception as exc:  # noqa: BLE001
-            logger.debug("WinSMTCProvider.seek_absolute_ticks(%d) failed: %s", target_ticks, exc)
+            logger.debug(
+                "WinSMTCProvider.seek_absolute_ticks(%d, target=%s) failed: %s",
+                target_ticks,
+                target_app,
+                exc,
+            )
             return False
 
-    async def _seek_absolute_ticks_async(self, target_ticks: int) -> bool:
+    async def _seek_absolute_ticks_async(
+        self,
+        target_ticks: int,
+        *,
+        target_app: str = "master",
+    ) -> bool:
         assert self._session_manager_cls is not None
         manager = await _await_if_needed(self._session_manager_cls.request_async())
-        if manager is None:
-            return False
-
-        session = manager.get_current_session()
+        session = _select_session(manager, target_app)
         if session is None:
             return False
 
@@ -308,13 +553,15 @@ class WinSMTCProvider:
         )
         return bool(result)
 
-    async def _seek_relative_async(self, delta_seconds: float) -> bool:
+    async def _seek_relative_async(
+        self,
+        delta_seconds: float,
+        *,
+        target_app: str = "master",
+    ) -> bool:
         assert self._session_manager_cls is not None
         manager = await _await_if_needed(self._session_manager_cls.request_async())
-        if manager is None:
-            return False
-
-        session = manager.get_current_session()
+        session = _select_session(manager, target_app)
         if session is None:
             return False
 
@@ -404,11 +651,20 @@ class SMTCScrubWorker:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._anchor: tuple[int, int, int] | None = None
+        self._anchor_target_app: str = "master"
         self._pending_ticks: int | None = None
+        self._pending_target_app: str = "master"
 
     @property
     def is_available(self) -> bool:
         return bool(self._provider.is_available)
+
+    def get_active_session_app_id(self) -> str | None:
+        """Return the AUMID of the current OS SMTC session via the underlying provider."""
+        getter = getattr(self._provider, "get_active_session_app_id", None)
+        if not callable(getter):
+            return None
+        return getter()
 
     def start(self) -> None:
         """Start the dedicated background SMTC scrub thread (idempotent)."""
@@ -435,7 +691,9 @@ class SMTCScrubWorker:
         with self._lock:
             self._thread = None
             self._anchor = None
+            self._anchor_target_app = "master"
             self._pending_ticks = None
+            self._pending_target_app = "master"
 
     def scrub(
         self,
@@ -446,19 +704,27 @@ class SMTCScrubWorker:
         target_app: str = "master",
     ) -> bool:
         """Anchor on start, coalesce absolute target ticks on move, and commit on end."""
-        del normalized_delta, target_app
+        del normalized_delta
         if not self.is_available or not math.isfinite(delta_seconds):
             return False
 
+        effective_target = (target_app or "master").strip() or "master"
+
         if phase == "start":
-            anchor = self._provider.read_seek_anchor(timeout_s=self._anchor_timeout_s)
+            anchor = self._provider.read_seek_anchor(
+                target_app=effective_target,
+                timeout_s=self._anchor_timeout_s,
+            )
             if anchor is None:
                 with self._lock:
                     self._anchor = None
+                    self._anchor_target_app = "master"
                 return False
             with self._lock:
                 self._anchor = anchor
+                self._anchor_target_app = effective_target
                 self._pending_ticks = None
+                self._pending_target_app = effective_target
             self.start()
             return True
 
@@ -472,6 +738,7 @@ class SMTCScrubWorker:
                     min(max_ticks, pos_ticks + int(round(delta_seconds * _TICKS_PER_SECOND))),
                 )
                 self._pending_ticks = target_ticks
+                self._pending_target_app = self._anchor_target_app
             self._wake.set()
             return True
 
@@ -485,6 +752,7 @@ class SMTCScrubWorker:
                     min(max_ticks, pos_ticks + int(round(delta_seconds * _TICKS_PER_SECOND))),
                 )
                 self._pending_ticks = target_ticks
+                self._pending_target_app = self._anchor_target_app
                 self._anchor = None
             self._wake.set()
             return True
@@ -499,19 +767,28 @@ class SMTCScrubWorker:
             while not self._stop_event.is_set():
                 with self._lock:
                     ticks = self._pending_ticks
+                    target_app = self._pending_target_app
                     self._pending_ticks = None
                     if ticks is None:
                         self._wake.clear()
                         break
                 try:
-                    self._provider.seek_absolute_ticks(
+                    ok = self._provider.seek_absolute_ticks(
                         ticks,
+                        target_app=target_app,
                         timeout_s=self._seek_timeout_s,
                     )
+                    if not ok:
+                        logger.debug(
+                            "SMTCScrubWorker.seek_absolute_ticks(%d, target=%s) returned False.",
+                            ticks,
+                            target_app,
+                        )
                 except Exception as exc:  # noqa: BLE001
                     logger.debug(
-                        "SMTCScrubWorker.seek_absolute_ticks(%d) failed: %s",
+                        "SMTCScrubWorker.seek_absolute_ticks(%d, target=%s) failed: %s",
                         ticks,
+                        target_app,
                         exc,
                     )
 

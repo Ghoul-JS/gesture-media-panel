@@ -6,6 +6,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import logging
+import re
 import threading
 import time
 from collections.abc import Iterable
@@ -18,6 +19,47 @@ logger = logging.getLogger(__name__)
 
 _SCRUB_CAPABILITIES: frozenset[str] = frozenset({"SEEK_SCRUB", "SEEK_FORWARD"})
 _START_WAIT_TIMEOUT_S: float = 0.12
+
+_BROWSER_TARGET_EXACT: frozenset[str] = frozenset(
+    {
+        "opera",
+        "operagx",
+        "chrome",
+        "msedge",
+        "edge",
+        "brave",
+        "vivaldi",
+        "arc",
+        "firefox",
+        "chromium",
+    }
+)
+
+_BROWSER_TARGET_SUBSTRINGS: tuple[str, ...] = (
+    "opera",
+    "chrome",
+    "chromium",
+    "msedge",
+    "edge",
+    "brave",
+    "vivaldi",
+    "firefox",
+)
+
+
+def is_browser_target_app(target_app: str) -> bool:
+    """Return True if ``target_app`` identifies a supported browser process/name."""
+    raw = (target_app or "").strip().lower()
+    if not raw:
+        return False
+    if raw.endswith(".exe"):
+        raw = raw[:-4]
+    norm = re.sub(r"[^a-z0-9]+", "", raw)
+    if not norm:
+        return False
+    if norm in _BROWSER_TARGET_EXACT:
+        return True
+    return any(browser in norm for browser in _BROWSER_TARGET_SUBSTRINGS)
 
 
 def _consume_future_exception(future: concurrent.futures.Future[Any]) -> None:
@@ -96,6 +138,13 @@ class WebSocketExtensionBridge:
                 return False
             return bool(self._capabilities & _SCRUB_CAPABILITIES)
 
+    def supports_target(self, target_app: str) -> bool:
+        """Return True for master or browser targets; False for explicit native desktop apps."""
+        normalized = (target_app or "").strip().lower()
+        if normalized in ("", "master"):
+            return True
+        return is_browser_target_app(target_app)
+
     def supports(self, command: MediaCommand) -> bool:
         """Return True when the attached extension advertises support for ``command``."""
         with self._lock:
@@ -112,6 +161,9 @@ class WebSocketExtensionBridge:
         target_app: str = "master",
     ) -> bool:
         """Forward a continuous scrub frame (start/move/end) to the connected browser extension."""
+        if not self.supports_target(target_app):
+            return False
+
         with self._lock:
             ws = self._ws
             loop = self._loop
@@ -147,6 +199,9 @@ class WebSocketExtensionBridge:
         target_app: str = "master",
     ) -> bool:
         """Forward a discrete media command (e.g. SEEK_FORWARD/SEEK_BACKWARD) to the extension."""
+        if not self.supports_target(target_app):
+            return False
+
         with self._lock:
             ws = self._ws
             loop = self._loop

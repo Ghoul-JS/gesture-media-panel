@@ -1532,6 +1532,383 @@ input[type="range"]:focus-visible::-webkit-slider-thumb {
   border-color: var(--border-strong);
 }
 
+.btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+.btn-tutorial {
+  padding: 6px 11px;
+  font-size: 12px;
+  border-radius: 999px;
+}
+
+.btn-tutorial svg {
+  color: var(--accent-cyan-hi);
+  flex-shrink: 0;
+}
+
+/* =========================================================================
+   Interactive Gesture Onboarding Tutorial Modal (Obsidian Studio)
+   ========================================================================= */
+.tutorial-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(5, 7, 11, 0.74);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  animation: tutorialFadeIn 0.18s ease-out;
+}
+
+.tutorial-dialog {
+  position: relative;
+  width: 100%;
+  max-width: 530px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px 18px;
+  border-radius: 18px;
+  background:
+    radial-gradient(ellipse 75% 45% at 15% 0%, rgba(6, 182, 212, 0.14) 0%, transparent 62%),
+    radial-gradient(ellipse 70% 45% at 88% 4%, rgba(168, 85, 247, 0.14) 0%, transparent 62%),
+    rgba(15, 19, 27, 0.94);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.08) inset,
+    0 24px 64px rgba(0, 0, 0, 0.65),
+    0 0 40px rgba(168, 85, 247, 0.08),
+    0 0 36px rgba(6, 182, 212, 0.08);
+  animation: tutorialSlideUp 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes tutorialFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes tutorialSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.tutorial-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.tutorial-header-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tutorial-kicker-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.tutorial-step-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: #cbd5e1;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border-subtle);
+}
+
+.tutorial-state-badge {
+  padding: 3px 9px;
+  font-size: 10px;
+  box-shadow: none;
+}
+
+.tutorial-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.tutorial-close-btn {
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text-secondary);
+  font-size: 19px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.tutorial-close-btn:hover {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.tutorial-close-btn:focus-visible {
+  outline: 2px solid var(--accent-blue-hi);
+  outline-offset: 2px;
+}
+
+.tutorial-stage-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tutorial-viewport {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 440 / 250;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-subtle);
+  background:
+    radial-gradient(circle at 50% 48%, rgba(30, 41, 66, 0.42) 0%, rgba(6, 8, 13, 0.98) 74%),
+    #06080d;
+  overflow: hidden;
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.55) inset,
+    0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+#tutorialCanvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.tutorial-live-hud {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  border: 1px solid var(--border-hairline);
+}
+
+.tutorial-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--accent-green);
+  box-shadow: 0 0 10px var(--accent-green);
+  transition: background-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.tutorial-live-caption {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 550;
+  color: #dbeafe;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tutorial-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tutorial-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.tutorial-tip-pill {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: var(--radius-md);
+  background: rgba(59, 130, 246, 0.075);
+  border: 1px solid rgba(96, 165, 250, 0.2);
+}
+
+.tutorial-tip-label {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.16);
+  padding: 2px 6px;
+  border-radius: 5px;
+  margin-top: 1px;
+}
+
+.tutorial-tip-text {
+  font-size: 12px;
+  line-height: 1.42;
+  color: #cbd5e1;
+}
+
+.tutorial-dots {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 2px 0;
+}
+
+.tutorial-dot {
+  width: 8px;
+  height: 8px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.3);
+  cursor: pointer;
+  transition: width 0.2s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.tutorial-dot:hover {
+  background: rgba(203, 213, 225, 0.65);
+}
+
+.tutorial-dot.is-active {
+  width: 26px;
+  background: linear-gradient(90deg, var(--accent-cyan-hi), var(--accent-violet-hi));
+  box-shadow: 0 0 12px rgba(34, 211, 238, 0.4);
+}
+
+.tutorial-dot:focus-visible {
+  outline: 2px solid var(--accent-blue-hi);
+  outline-offset: 2px;
+}
+
+.tutorial-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.tutorial-footer-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.tutorial-footer-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.tutorial-checkbox-label {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.tutorial-checkbox-label:hover {
+  color: var(--text-primary);
+}
+
+.tutorial-checkbox-label input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.tutorial-checkbox-box {
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.tutorial-checkbox-box::after {
+  content: "";
+  width: 8px;
+  height: 4.5px;
+  border-left: 1.8px solid #ffffff;
+  border-bottom: 1.8px solid #ffffff;
+  transform: rotate(-45deg) translate(0.5px, -0.5px) scale(0);
+  transition: transform 0.14s ease;
+}
+
+.tutorial-checkbox-label input:checked + .tutorial-checkbox-box {
+  background: var(--accent-blue);
+  border-color: var(--accent-blue-hi);
+}
+
+.tutorial-checkbox-label input:checked + .tutorial-checkbox-box::after {
+  transform: rotate(-45deg) translate(0.5px, -0.5px) scale(1);
+}
+
+.tutorial-checkbox-label input:focus-visible + .tutorial-checkbox-box {
+  outline: 2px solid var(--accent-blue-hi);
+  outline-offset: 2px;
+}
+
+.tutorial-skip-btn {
+  padding: 5px 10px;
+  font-size: 11.5px;
+}
+
 /* =========================================================================
    Responsive Breakpoints
    ========================================================================= */
@@ -1571,5 +1948,29 @@ input[type="range"]:focus-visible::-webkit-slider-thumb {
     white-space: normal;
     text-align: center;
     max-width: calc(100% - 28px);
+  }
+
+  .tutorial-backdrop {
+    padding: 12px;
+  }
+
+  .tutorial-dialog {
+    padding: 15px 15px 14px;
+    max-height: calc(100vh - 24px);
+    overflow-y: auto;
+  }
+
+  .tutorial-footer {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .tutorial-footer-left {
+    justify-content: space-between;
+  }
+
+  .tutorial-footer-right {
+    margin-left: 0;
+    justify-content: flex-end;
   }
 }

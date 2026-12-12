@@ -18,7 +18,10 @@ from gesture_media_panel.adapters.web import (
     create_web_app,
     is_origin_allowed,
 )
-from gesture_media_panel.adapters.web.extension_bridge import WebSocketExtensionBridge
+from gesture_media_panel.adapters.web.extension_bridge import (
+    WebSocketExtensionBridge,
+    is_browser_target_app,
+)
 from gesture_media_panel.adapters.web.protocol import (
     ConfigUpdatePayload,
     apply_config_patch,
@@ -624,6 +627,9 @@ def test_static_web_panel_served_cleanly_without_cdn_or_eager_mjpeg(tmp_path: Pa
     assert 'id="scrubBadge"' in html
     assert 'id="seekScrubSpanSeconds"' in html
     assert 'id="seekHorizontalSpan"' in html
+    assert 'id="tutorialModal"' in html
+    assert 'id="tutorialCanvas"' in html
+    assert 'id="tutorialOpenBtn"' in html
 
 
 # ---------------------------------------------------------------------------
@@ -813,3 +819,54 @@ def test_config_update_continuous_scrub_thresholds_and_extension_origins(tmp_pat
             client.put("/api/config", json={"allowed_extension_origins": [bad_origin]}).status_code
             == 422
         )
+
+
+def test_websocket_extension_bridge_rejects_non_browser_targets_and_allows_opera() -> None:
+    sent: list[dict[str, Any]] = []
+
+    class FakeWS:
+        async def send_json(self, data: dict[str, Any]) -> None:
+            sent.append(data)
+
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+
+    try:
+        assert is_browser_target_app("opera.exe") is True
+        assert is_browser_target_app("opera_gx.exe") is True
+        assert is_browser_target_app("spotify.exe") is False
+        assert is_browser_target_app("vlc.exe") is False
+
+        bridge = WebSocketExtensionBridge()
+        bridge.attach(
+            FakeWS(),
+            loop,
+            extension_id="ext-opera",
+            capabilities=["SEEK_SCRUB", "SEEK_FORWARD", "PLAY_PAUSE"],
+        )
+
+        assert bridge.supports_target("master") is True
+        assert bridge.supports_target("opera.exe") is True
+        assert bridge.supports_target("spotify.exe") is False
+        assert bridge.supports_target("vlc.exe") is False
+
+        # Explicit non-browser target MUST be rejected immediately without sending over WS
+        assert bridge.scrub("start", 0.0, target_app="spotify.exe") is False
+        assert bridge.send_command(MediaCommand.PLAY_PAUSE, target_app="spotify.exe") is False
+        assert sent == []
+
+        # Explicit browser target (opera.exe) succeeds and forwards over WS
+        assert bridge.scrub("start", 0.0, target_app="opera.exe") is True
+        assert bridge.scrub("move", 10.0, target_app="opera.exe") is True
+        assert bridge.send_command(MediaCommand.PLAY_PAUSE, target_app="opera.exe") is True
+
+        done = asyncio.run_coroutine_threadsafe(asyncio.sleep(0.05), loop)
+        done.result(timeout=1.0)
+        assert len(sent) == 3
+        assert sent[0]["payload"]["target_app"] == "opera.exe"
+        assert sent[2]["payload"]["command"] == "PLAY_PAUSE"
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(timeout=2.0)
+        loop.close()

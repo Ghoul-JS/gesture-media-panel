@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -45,6 +46,50 @@ RouteSource = Literal[
 
 DEFAULT_EXTENSION_TIMEOUT_MS: int = 150
 
+_SMTC_TRANSPORT_COMMANDS: frozenset[MediaCommand] = frozenset(
+    {
+        MediaCommand.PLAY_PAUSE,
+        MediaCommand.NEXT_TRACK,
+        MediaCommand.PREV_TRACK,
+    }
+)
+
+_BROWSER_APP_SUBSTRINGS: tuple[str, ...] = (
+    "opera",
+    "chrome",
+    "chromium",
+    "msedge",
+    "edge",
+    "brave",
+    "vivaldi",
+    "firefox",
+    "waterfox",
+)
+
+_BROWSER_APP_EXACT_TOKENS: frozenset[str] = frozenset(
+    {
+        "arc",
+        "arcbrowser",
+        "zen",
+        "zenbrowser",
+    }
+)
+
+
+def _is_browser_app_id(app_id: str) -> bool:
+    raw = (app_id or "").strip().lower()
+    if not raw:
+        return False
+    if raw.endswith(".exe"):
+        raw = raw[:-4]
+    norm = re.sub(r"[^a-z0-9]+", "", raw)
+    if not norm:
+        return False
+    if any(browser in norm for browser in _BROWSER_APP_SUBSTRINGS):
+        return True
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", raw) if tok]
+    return any(tok in _BROWSER_APP_EXACT_TOKENS for tok in tokens)
+
 
 @dataclass(frozen=True, slots=True)
 class DispatchResult:
@@ -66,6 +111,7 @@ class CommandDispatcher:
         *,
         audio_controller: AudioController,
         media_controller: MediaController,
+        smtc_media_controller: MediaController | None = None,
         smtc_seek_controller: SeekController | None = None,
         arrow_seek_controller: MediaController | None = None,
         extension_scrub_controller: ScrubController | None = None,
@@ -85,6 +131,7 @@ class CommandDispatcher:
         self._config = cfg
         self._audio_controller = audio_controller
         self._media_controller = media_controller
+        self._smtc_media_controller = smtc_media_controller
         self._smtc_seek_controller = smtc_seek_controller
         self._arrow_seek_controller = arrow_seek_controller
         self._extension_scrub_controller = extension_scrub_controller
@@ -238,7 +285,11 @@ class CommandDispatcher:
 
         # Phase 2 hook: try optional browser extension first with bounded 150 ms timeout.
         extension_attempted = False
-        if extension_ctrl is not None and self._safe_supports(extension_ctrl, cmd):
+        if (
+            extension_ctrl is not None
+            and self._safe_supports_target(extension_ctrl, target)
+            and self._safe_supports(extension_ctrl, cmd)
+        ):
             extension_attempted = True
             if self._try_extension_command(extension_ctrl, cmd, target):
                 return DispatchResult(
@@ -318,6 +369,45 @@ class CommandDispatcher:
                         target_app=target,
                     )
 
+        # Per-app SMTC transport routing for explicit non-master targets.
+        if (
+            cmd in _SMTC_TRANSPORT_COMMANDS
+            and target.strip().lower() not in ("", "master")
+            and self._smtc_media_controller is not None
+            and self._safe_supports(self._smtc_media_controller, cmd)
+        ):
+            smtc_attempted = True
+            try:
+                smtc_ok = bool(
+                    self._smtc_media_controller.send_command(cmd, target_app=target)
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "SMTC MediaController.send_command(%s, target=%s) raised: %s",
+                    cmd.value,
+                    target,
+                    exc,
+                )
+                smtc_ok = False
+            if smtc_ok:
+                return DispatchResult(
+                    handled=True,
+                    routed_via="win_smtc",
+                    latency_ms=self._elapsed_ms(start_s),
+                    fallback_used=extension_attempted,
+                    command=cmd,
+                    target_app=target,
+                )
+            if not fallback_to_master:
+                return DispatchResult(
+                    handled=False,
+                    routed_via="none",
+                    latency_ms=self._elapsed_ms(start_s),
+                    fallback_used=extension_attempted,
+                    command=cmd,
+                    target_app=target,
+                )
+
         # Primary Windows route for transport commands: Win32 SendInput.
         if self._safe_supports(self._media_controller, cmd):
             try:
@@ -347,7 +437,7 @@ class CommandDispatcher:
 
     def _dispatch_seek_scrub(self, event: SeekScrubEvent, start_s: float) -> DispatchResult:
         with self._lock:
-            target = event.target_app or self._default_target_app
+            target = (event.target_app or self._default_target_app or "master").strip()
             ext_ctrl = self._extension_scrub_controller
             smtc_ctrl = self._smtc_scrub_controller
             step_s = max(self._config.thresholds.seek_step_seconds, 1.0)
@@ -362,37 +452,87 @@ class CommandDispatcher:
             )
 
         if event.phase == "start":
-            ext_attempted = False
-            if ext_ctrl is not None:
-                ext_available, ext_errored = self._safe_scrub_available(ext_ctrl)
-                ext_attempted = ext_available or ext_errored
-                if ext_available and self._safe_scrub(ext_ctrl, event, target=target):
-                    with self._lock:
-                        self._scrub_route = "browser_extension"
-                        self._arrow_fallback_step_index = 0
-                    return DispatchResult(
-                        handled=True,
-                        routed_via="browser_extension",
-                        latency_ms=self._elapsed_ms(start_s),
-                        fallback_used=False,
-                        target_app=target,
-                    )
+            ext_supports_target = ext_ctrl is not None and self._safe_supports_target(
+                ext_ctrl, target
+            )
+            prefer_smtc_first = not ext_supports_target
+            smtc_prechecked = False
+            smtc_available = False
+            smtc_errored = False
 
-            smtc_attempted = False
-            if smtc_ctrl is not None:
+            if not prefer_smtc_first and target.lower() in ("", "master") and smtc_ctrl is not None:
                 smtc_available, smtc_errored = self._safe_scrub_available(smtc_ctrl)
-                smtc_attempted = smtc_available or smtc_errored
-                if smtc_available and self._safe_scrub(smtc_ctrl, event, target=target):
-                    with self._lock:
-                        self._scrub_route = "win_smtc"
-                        self._arrow_fallback_step_index = 0
-                    return DispatchResult(
-                        handled=True,
-                        routed_via="win_smtc",
-                        latency_ms=self._elapsed_ms(start_s),
-                        fallback_used=ext_attempted,
-                        target_app=target,
-                    )
+                smtc_prechecked = True
+                if smtc_available:
+                    active_id = self._safe_active_session_app_id(smtc_ctrl)
+                    if active_id and not _is_browser_app_id(active_id):
+                        prefer_smtc_first = True
+
+            ext_attempted = False
+            smtc_attempted = False
+
+            if prefer_smtc_first:
+                if smtc_ctrl is not None:
+                    if not smtc_prechecked:
+                        smtc_available, smtc_errored = self._safe_scrub_available(smtc_ctrl)
+                    smtc_attempted = smtc_available or smtc_errored
+                    if smtc_available and self._safe_scrub(smtc_ctrl, event, target=target):
+                        with self._lock:
+                            self._scrub_route = "win_smtc"
+                            self._arrow_fallback_step_index = 0
+                        return DispatchResult(
+                            handled=True,
+                            routed_via="win_smtc",
+                            latency_ms=self._elapsed_ms(start_s),
+                            fallback_used=False,
+                            target_app=target,
+                        )
+
+                if ext_ctrl is not None and ext_supports_target:
+                    ext_available, ext_errored = self._safe_scrub_available(ext_ctrl)
+                    ext_attempted = ext_available or ext_errored
+                    if ext_available and self._safe_scrub(ext_ctrl, event, target=target):
+                        with self._lock:
+                            self._scrub_route = "browser_extension"
+                            self._arrow_fallback_step_index = 0
+                        return DispatchResult(
+                            handled=True,
+                            routed_via="browser_extension",
+                            latency_ms=self._elapsed_ms(start_s),
+                            fallback_used=smtc_attempted,
+                            target_app=target,
+                        )
+            else:
+                if ext_ctrl is not None and ext_supports_target:
+                    ext_available, ext_errored = self._safe_scrub_available(ext_ctrl)
+                    ext_attempted = ext_available or ext_errored
+                    if ext_available and self._safe_scrub(ext_ctrl, event, target=target):
+                        with self._lock:
+                            self._scrub_route = "browser_extension"
+                            self._arrow_fallback_step_index = 0
+                        return DispatchResult(
+                            handled=True,
+                            routed_via="browser_extension",
+                            latency_ms=self._elapsed_ms(start_s),
+                            fallback_used=False,
+                            target_app=target,
+                        )
+
+                if smtc_ctrl is not None:
+                    if not smtc_prechecked:
+                        smtc_available, smtc_errored = self._safe_scrub_available(smtc_ctrl)
+                    smtc_attempted = smtc_available or smtc_errored
+                    if smtc_available and self._safe_scrub(smtc_ctrl, event, target=target):
+                        with self._lock:
+                            self._scrub_route = "win_smtc"
+                            self._arrow_fallback_step_index = 0
+                        return DispatchResult(
+                            handled=True,
+                            routed_via="win_smtc",
+                            latency_ms=self._elapsed_ms(start_s),
+                            fallback_used=ext_attempted,
+                            target_app=target,
+                        )
 
             if self._arrow_seek_controller is not None:
                 with self._lock:
@@ -748,6 +888,30 @@ class CommandDispatcher:
         except Exception as exc:  # noqa: BLE001
             logger.debug("Controller.supports(%s) raised: %s", cmd.value, exc)
             return False
+
+    def _safe_supports_target(self, controller: object, target: str) -> bool:
+        checker = getattr(controller, "supports_target", None)
+        if not callable(checker):
+            return True
+        try:
+            return bool(checker(target))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Controller.supports_target(%s) raised: %s", target, exc)
+            return False
+
+    def _safe_active_session_app_id(self, controller: object) -> str | None:
+        getter = getattr(controller, "get_active_session_app_id", None)
+        if not callable(getter):
+            return None
+        try:
+            raw = getter()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Controller.get_active_session_app_id() raised: %s", exc)
+            return None
+        if not isinstance(raw, str):
+            return None
+        cleaned = raw.strip()
+        return cleaned or None
 
     def _elapsed_ms(self, start_s: float) -> float:
         return max(0.0, (self._clock_s() - start_s) * 1000.0)

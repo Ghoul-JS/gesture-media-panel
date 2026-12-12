@@ -298,6 +298,7 @@ def build_application_runtime(
     command_dispatcher = CommandDispatcher(
         audio_controller=audio_worker,
         media_controller=media_controller,
+        smtc_media_controller=now_playing_provider,
         smtc_seek_controller=now_playing_provider,
         arrow_seek_controller=arrow_seek_controller,
         smtc_scrub_controller=smtc_scrub_worker,

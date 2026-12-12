@@ -19,10 +19,19 @@ from gesture_media_panel.adapters.windows.win_smtc import (
     NullNowPlayingProvider,
     SMTCScrubWorker,
     WinSMTCProvider,
+    _select_session,
+    _session_matches_target,
     create_now_playing_provider,
+    is_browser_app_id,
     map_smtc_playback_status,
 )
-from gesture_media_panel.ports.media import NowPlayingProvider, ScrubController, SeekController
+from gesture_media_panel.domain.models import MediaCommand
+from gesture_media_panel.ports.media import (
+    MediaController,
+    NowPlayingProvider,
+    ScrubController,
+    SeekController,
+)
 
 
 @dataclass
@@ -55,6 +64,7 @@ class FakeSMTCSession:
         self._seek_error = seek_error
         self.media_props_calls = 0
         self.seek_calls: list[int] = []
+        self.command_calls: list[str] = []
 
     async def try_get_media_properties_async(self) -> FakeMediaProperties:
         self.media_props_calls += 1
@@ -74,15 +84,38 @@ class FakeSMTCSession:
             raise self._seek_error
         return self._seek_return
 
+    async def try_toggle_play_pause_async(self) -> bool:
+        self.command_calls.append("PLAY_PAUSE")
+        return True
+
+    async def try_skip_next_async(self) -> bool:
+        self.command_calls.append("NEXT_TRACK")
+        return True
+
+    async def try_skip_previous_async(self) -> bool:
+        self.command_calls.append("PREV_TRACK")
+        return True
+
 
 class FakeSMTCManager:
-    def __init__(self, session: FakeSMTCSession | None) -> None:
+    def __init__(
+        self,
+        session: FakeSMTCSession | None,
+        *,
+        sessions: list[FakeSMTCSession] | None = None,
+    ) -> None:
         self._session = session
+        self._sessions = sessions
         self.get_session_calls = 0
 
     def get_current_session(self) -> FakeSMTCSession | None:
         self.get_session_calls += 1
         return self._session
+
+    def get_sessions(self) -> list[FakeSMTCSession]:
+        if self._sessions is not None:
+            return list(self._sessions)
+        return [self._session] if self._session is not None else []
 
 
 def _build_fake_winrt_module(manager: FakeSMTCManager) -> Any:
@@ -432,8 +465,10 @@ def test_smtc_scrub_worker_anchors_once_coalesces_moves_clamps_and_commits_on_en
         def read_seek_anchor(
             self,
             timeout_s: float | None = None,
+            *,
+            target_app: str = "master",
         ) -> tuple[int, int, int] | None:
-            del timeout_s
+            del timeout_s, target_app
             self.anchor_calls += 1
             return self.anchor
 
@@ -441,8 +476,10 @@ def test_smtc_scrub_worker_anchors_once_coalesces_moves_clamps_and_commits_on_en
             self,
             target_ticks: int,
             timeout_s: float | None = None,
+            *,
+            target_app: str = "master",
         ) -> bool:
-            del timeout_s
+            del timeout_s, target_app
             self.seek_calls.append(target_ticks)
             if len(self.seek_calls) == 1:
                 first_seek_started.set()
@@ -524,3 +561,127 @@ def test_smtc_scrub_worker_returns_false_on_unseekable_or_unavailable_provider()
         assert null_worker.scrub("start", 0.0) is False
     finally:
         null_worker.stop()
+
+
+def test_select_session_matches_real_opera_and_spotify_aumids_without_silent_fallback() -> None:
+    spotify_aumid = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
+    opera_aumid = "OperaSoftware.OperaGXWebBrowser.1637434584"
+
+    assert is_browser_app_id(opera_aumid) is True
+    assert is_browser_app_id("chrome.exe") is True
+    assert is_browser_app_id("TheBrowserCompany.Arc_abc!Arc") is True
+    assert is_browser_app_id(spotify_aumid) is False
+    assert is_browser_app_id("vlc.exe") is False
+
+    assert _session_matches_target(opera_aumid, "opera.exe") is True
+    assert _session_matches_target(opera_aumid, "opera_gx.exe") is True
+    assert _session_matches_target(spotify_aumid, "spotify.exe") is True
+    assert _session_matches_target(spotify_aumid, "opera.exe") is False
+    assert _session_matches_target("Microsoft.MicrosoftEdge.Stable!App", "msedge.exe") is True
+    assert _session_matches_target("MSEdge", "edge.exe") is True
+
+    spotify_session = FakeSMTCSession(app_id=spotify_aumid, playback_status=4)
+    opera_paused = FakeSMTCSession(app_id=opera_aumid, playback_status=5)
+    opera_playing = FakeSMTCSession(app_id=opera_aumid, playback_status=4)
+
+    manager = FakeSMTCManager(
+        spotify_session,
+        sessions=[spotify_session, opera_paused, opera_playing],
+    )
+    assert _select_session(manager, "master") is spotify_session
+    assert _select_session(manager, "spotify.exe") is spotify_session
+    assert _select_session(manager, "opera.exe") is opera_playing
+
+    # When Opera has no session, explicit target_app="opera.exe" MUST return None (not Spotify!)
+    spotify_only_manager = FakeSMTCManager(spotify_session, sessions=[spotify_session])
+    assert _select_session(spotify_only_manager, "opera.exe") is None
+    assert _select_session(spotify_only_manager, "spotify.exe") is spotify_session
+
+
+def test_win_smtc_send_command_targets_exact_app_session_only() -> None:
+    spotify_aumid = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
+    opera_aumid = "OperaSoftware.OperaGXWebBrowser.1637434584"
+
+    spotify = FakeSMTCSession(app_id=spotify_aumid, playback_status=4)
+    opera = FakeSMTCSession(app_id=opera_aumid, playback_status=5)
+    manager = FakeSMTCManager(spotify, sessions=[spotify, opera])
+
+    provider = WinSMTCProvider(
+        winrt_module_loader=lambda: _build_fake_winrt_module(manager),
+    )
+    assert isinstance(provider, MediaController)
+    assert provider.supports(MediaCommand.PLAY_PAUSE) is True
+    assert provider.supports(MediaCommand.NEXT_TRACK) is True
+    assert provider.supports(MediaCommand.PREV_TRACK) is True
+    assert provider.supports(MediaCommand.TOGGLE_MUTE) is False
+    assert provider.get_active_session_app_id() == spotify_aumid
+
+    assert provider.send_command(MediaCommand.PLAY_PAUSE, target_app="opera.exe") is True
+    assert provider.send_command(MediaCommand.NEXT_TRACK, target_app="opera.exe") is True
+    assert provider.send_command(MediaCommand.PREV_TRACK, target_app="spotify.exe") is True
+    assert opera.command_calls == ["PLAY_PAUSE", "NEXT_TRACK"]
+    assert spotify.command_calls == ["PREV_TRACK"]
+
+    # Explicit target with no matching session returns False without touching Spotify or Opera
+    assert provider.send_command(MediaCommand.PLAY_PAUSE, target_app="vlc.exe") is False
+    assert opera.command_calls == ["PLAY_PAUSE", "NEXT_TRACK"]
+    assert spotify.command_calls == ["PREV_TRACK"]
+
+    null_provider = NullNowPlayingProvider()
+    assert isinstance(null_provider, MediaController)
+    assert null_provider.supports(MediaCommand.PLAY_PAUSE) is False
+    assert null_provider.send_command(MediaCommand.PLAY_PAUSE, target_app="opera.exe") is False
+    assert null_provider.get_active_session_app_id() is None
+
+
+def test_smtc_scrub_worker_forwards_target_app_across_start_move_end() -> None:
+    ticks = 10_000_000
+    spotify_aumid = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
+    opera_aumid = "OperaSoftware.OperaGXWebBrowser.1637434584"
+
+    spotify_timeline = SimpleNamespace(
+        position=datetime.timedelta(seconds=40),
+        min_seek_time=datetime.timedelta(seconds=0),
+        max_seek_time=datetime.timedelta(seconds=240),
+    )
+    opera_timeline = SimpleNamespace(
+        position=datetime.timedelta(seconds=100),
+        min_seek_time=datetime.timedelta(seconds=0),
+        max_seek_time=datetime.timedelta(seconds=600),
+    )
+    spotify = FakeSMTCSession(
+        app_id=spotify_aumid,
+        controls=SimpleNamespace(is_playback_position_enabled=True),
+        timeline=spotify_timeline,
+    )
+    opera = FakeSMTCSession(
+        app_id=opera_aumid,
+        controls=SimpleNamespace(is_playback_position_enabled=True),
+        timeline=opera_timeline,
+    )
+    # Opera is the current OS session, but user explicitly scrubs spotify.exe
+    manager = FakeSMTCManager(opera, sessions=[opera, spotify])
+    provider = WinSMTCProvider(
+        winrt_module_loader=lambda: _build_fake_winrt_module(manager),
+    )
+    worker = SMTCScrubWorker(provider)
+    try:
+        assert worker.get_active_session_app_id() == opera_aumid
+        assert worker.scrub("start", 0.0, target_app="spotify.exe") is True
+        assert worker.scrub("move", 12.0, target_app="spotify.exe") is True
+
+        deadline = time.monotonic() + 2.0
+        while len(spotify.seek_calls) < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        assert worker.scrub("end", 20.0, target_app="spotify.exe") is True
+        deadline = time.monotonic() + 2.0
+        while (not spotify.seek_calls or spotify.seek_calls[-1] != 60 * ticks) and (
+            time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+
+        assert spotify.seek_calls[-1] == 60 * ticks
+        assert opera.seek_calls == []
+    finally:
+        worker.stop()

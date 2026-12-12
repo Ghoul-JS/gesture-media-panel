@@ -857,3 +857,156 @@ def test_scrub_extension_disconnect_mid_session_degrades_gracefully() -> None:
     )
     assert r_none.handled is False
     assert r_none.routed_via == "none"
+
+
+def test_per_app_transport_command_routes_via_smtc_and_respects_fallback_to_master() -> None:
+    audio = FakeAudioController()
+    os_media = FakeMediaController()
+    smtc_media = FakeMediaController(
+        supported={
+            MediaCommand.PLAY_PAUSE,
+            MediaCommand.NEXT_TRACK,
+            MediaCommand.PREV_TRACK,
+        },
+        return_value=True,
+    )
+    config = AppConfig(volume=VolumeConfig(target_app="opera.exe", fallback_to_master=False))
+    dispatcher = CommandDispatcher(
+        audio_controller=audio,
+        media_controller=os_media,
+        smtc_media_controller=smtc_media,
+        config=config,
+    )
+
+    # 1. Explicit target_app="opera.exe" routes to SMTC instead of global Win32 SendInput
+    ev_opera = MediaCommandEvent(
+        timestamp_ms=100,
+        command=MediaCommand.PLAY_PAUSE,
+        source_gesture=GestureType.VICTORY,
+        target_app="opera.exe",
+    )
+    res_ok = dispatcher.dispatch(ev_opera)
+    assert res_ok.handled is True
+    assert res_ok.routed_via == "win_smtc"
+    assert res_ok.fallback_used is False
+    assert smtc_media.calls == [(MediaCommand.PLAY_PAUSE, "opera.exe")]
+    assert os_media.calls == []
+
+    # 2. Target SMTC session absent + fallback_to_master=False -> MUST NOT fire global SendInput
+    smtc_media.return_value = False
+    res_blocked = dispatcher.dispatch(ev_opera)
+    assert res_blocked.handled is False
+    assert res_blocked.routed_via == "none"
+    assert os_media.calls == []
+
+    # 3. Target SMTC session absent + fallback_to_master=True -> falls back to Win32 SendInput
+    dispatcher.update_config(
+        AppConfig(volume=VolumeConfig(target_app="opera.exe", fallback_to_master=True))
+    )
+    res_fallback = dispatcher.dispatch(ev_opera)
+    assert res_fallback.handled is True
+    assert res_fallback.routed_via == "win32_sendinput"
+    assert res_fallback.fallback_used is True
+    assert os_media.calls == [(MediaCommand.PLAY_PAUSE, "opera.exe")]
+
+
+def test_scrub_skips_extension_for_explicit_spotify_and_prioritizes_active_smtc_in_master() -> None:
+    class _BrowserOnlyScrubController(FakeScrubController):
+        def supports_target(self, target_app: str) -> bool:
+            norm = target_app.strip().lower()
+            return norm in ("", "master", "opera.exe", "chrome.exe")
+
+    class _SessionAwareSMTCScrubController(FakeScrubController):
+        def __init__(self, active_app_id: str | None) -> None:
+            super().__init__(available=True, return_value=True)
+            self.active_app_id = active_app_id
+
+        def get_active_session_app_id(self) -> str | None:
+            return self.active_app_id
+
+    audio = FakeAudioController()
+    os_media = FakeMediaController()
+    ext_scrub = _BrowserOnlyScrubController(available=True, return_value=True)
+    smtc_scrub = _SessionAwareSMTCScrubController(
+        active_app_id="SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
+    )
+    dispatcher = CommandDispatcher(
+        audio_controller=audio,
+        media_controller=os_media,
+        extension_scrub_controller=ext_scrub,
+        smtc_scrub_controller=smtc_scrub,
+    )
+
+    # 1. Explicit target_app="spotify.exe" skips extension completely and routes to SMTC
+    r1 = dispatcher.dispatch(
+        SeekScrubEvent(
+            phase="start",
+            delta_seconds=0.0,
+            normalized_delta=0.0,
+            timestamp_ms=100,
+            target_app="spotify.exe",
+        )
+    )
+    r1_end = dispatcher.dispatch(
+        SeekScrubEvent(
+            phase="end",
+            delta_seconds=15.0,
+            normalized_delta=0.25,
+            timestamp_ms=150,
+            target_app="spotify.exe",
+        )
+    )
+    assert (r1.handled, r1.routed_via, r1.fallback_used) == (True, "win_smtc", False)
+    assert (r1_end.handled, r1_end.routed_via) == (True, "win_smtc")
+    assert ext_scrub.calls == []
+    assert [c[0] for c in smtc_scrub.calls] == ["start", "end"]
+    assert smtc_scrub.calls[0][3] == "spotify.exe"
+
+    # 2. target_app="master" with Spotify active in SMTC routes to SMTC (not background Opera ext)
+    smtc_scrub.calls.clear()
+    r2 = dispatcher.dispatch(
+        SeekScrubEvent(
+            phase="start",
+            delta_seconds=0.0,
+            normalized_delta=0.0,
+            timestamp_ms=200,
+            target_app="master",
+        )
+    )
+    dispatcher.dispatch(
+        SeekScrubEvent(
+            phase="end",
+            delta_seconds=10.0,
+            normalized_delta=0.2,
+            timestamp_ms=250,
+            target_app="master",
+        )
+    )
+    assert (r2.handled, r2.routed_via, r2.fallback_used) == (True, "win_smtc", False)
+    assert ext_scrub.calls == []
+    assert [c[0] for c in smtc_scrub.calls] == ["start", "end"]
+
+    # 3. target_app="master" with Opera GX active in SMTC routes to browser_extension
+    smtc_scrub.calls.clear()
+    smtc_scrub.active_app_id = "OperaSoftware.OperaGXWebBrowser.1637434584"
+    r3 = dispatcher.dispatch(
+        SeekScrubEvent(
+            phase="start",
+            delta_seconds=0.0,
+            normalized_delta=0.0,
+            timestamp_ms=300,
+            target_app="master",
+        )
+    )
+    dispatcher.dispatch(
+        SeekScrubEvent(
+            phase="end",
+            delta_seconds=8.0,
+            normalized_delta=0.15,
+            timestamp_ms=350,
+            target_app="master",
+        )
+    )
+    assert (r3.handled, r3.routed_via, r3.fallback_used) == (True, "browser_extension", False)
+    assert [c[0] for c in ext_scrub.calls] == ["start", "end"]
+    assert smtc_scrub.calls == []

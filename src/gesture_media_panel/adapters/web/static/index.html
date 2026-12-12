@@ -42,6 +42,15 @@
           <span class="switch-label">Vista Cámara</span>
         </label>
 
+        <button type="button" class="btn btn-ghost btn-tutorial" id="tutorialOpenBtn" title="Ver guía animada de gestos">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10"></circle>
+            <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path>
+            <line x1="12" y1="17" x2="12.01" y2="17"></line>
+          </svg>
+          <span>Tutorial</span>
+        </button>
+
         <button type="button" class="btn btn-primary" id="cameraToggleBtn">
           Pausar Cámara
         </button>
@@ -419,6 +428,67 @@
         </div>
       </aside>
     </main>
+  </div>
+
+  <!-- Interactive Gesture Onboarding Tutorial Modal -->
+  <div id="tutorialModal" class="tutorial-backdrop" role="dialog" aria-modal="true" aria-labelledby="tutorialTitle" hidden>
+    <div class="tutorial-dialog">
+      <div class="tutorial-header">
+        <div class="tutorial-header-meta">
+          <div class="tutorial-kicker-row">
+            <span class="tutorial-step-pill" id="tutorialStepPill">Paso 1 de 5</span>
+            <span class="fsm-badge fsm-ARMED tutorial-state-badge" id="tutorialStateBadge">ARMED</span>
+          </div>
+          <h2 class="tutorial-title" id="tutorialTitle">Despertar el control</h2>
+        </div>
+        <button type="button" class="tutorial-close-btn" id="tutorialCloseBtn" aria-label="Cerrar tutorial">&times;</button>
+      </div>
+
+      <div class="tutorial-stage-wrap">
+        <div class="tutorial-viewport">
+          <canvas id="tutorialCanvas" width="440" height="250" aria-label="Demostración animada del gesto con 21 landmarks"></canvas>
+          <span class="vf-corner vf-tl" aria-hidden="true"></span>
+          <span class="vf-corner vf-tr" aria-hidden="true"></span>
+          <span class="vf-corner vf-bl" aria-hidden="true"></span>
+          <span class="vf-corner vf-br" aria-hidden="true"></span>
+        </div>
+        <div class="tutorial-live-hud" aria-live="polite">
+          <span class="tutorial-live-dot" id="tutorialLiveDot" aria-hidden="true"></span>
+          <span class="tutorial-live-caption" id="tutorialLiveCaption">Palma abierta · Manteniendo clutch (0%)</span>
+        </div>
+      </div>
+
+      <div class="tutorial-body">
+        <p class="tutorial-desc" id="tutorialDesc"></p>
+        <div class="tutorial-tip-pill">
+          <span class="tutorial-tip-label">Tip</span>
+          <span class="tutorial-tip-text" id="tutorialTip"></span>
+        </div>
+      </div>
+
+      <div class="tutorial-dots" id="tutorialDots" role="tablist" aria-label="Pasos del tutorial">
+        <button type="button" class="tutorial-dot is-active" data-tutorial-step="0" role="tab" aria-selected="true" aria-label="Paso 1: Despertar el control"></button>
+        <button type="button" class="tutorial-dot" data-tutorial-step="1" role="tab" aria-selected="false" aria-label="Paso 2: Volumen continuo"></button>
+        <button type="button" class="tutorial-dot" data-tutorial-step="2" role="tab" aria-selected="false" aria-label="Paso 3: Adelantar y atrasar"></button>
+        <button type="button" class="tutorial-dot" data-tutorial-step="3" role="tab" aria-selected="false" aria-label="Paso 4: Play/Pausa y Silencio"></button>
+        <button type="button" class="tutorial-dot" data-tutorial-step="4" role="tab" aria-selected="false" aria-label="Paso 5: Cambiar pista"></button>
+      </div>
+
+      <div class="tutorial-footer">
+        <div class="tutorial-footer-left">
+          <label class="tutorial-checkbox-label">
+            <input type="checkbox" id="tutorialDontShowAgain">
+            <span class="tutorial-checkbox-box" aria-hidden="true"></span>
+            <span>No mostrar automáticamente al iniciar</span>
+          </label>
+          <button type="button" class="btn btn-ghost tutorial-skip-btn" id="tutorialSkipBtn">Saltar</button>
+        </div>
+        <div class="tutorial-footer-right">
+          <button type="button" class="btn btn-ghost" id="tutorialPrevBtn">Anterior</button>
+          <button type="button" class="btn btn-primary" id="tutorialNextBtn">Siguiente</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script src="/static/app.js" defer></script>
