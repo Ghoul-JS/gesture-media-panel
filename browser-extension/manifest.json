@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "Gesture Media Panel — Smooth Video Scrub",
+  "version": "0.1.0",
+  "description": "Puente local (127.0.0.1) para scrub continuo y fluido de video/audio desde Gesture Media Panel.",
+  "permissions": [
+    "tabs",
+    "alarms"
+  ],
+  "host_permissions": [
+    "*://*.youtube.com/*",
+    "*://*.twitch.tv/*",
+    "*://*.vimeo.com/*",
+    "*://*.netflix.com/*",
+    "*://open.spotify.com/*",
+    "*://*.facebook.com/*",
+    "http://127.0.0.1:8765/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.youtube.com/*",
+        "*://*.twitch.tv/*",
+        "*://*.vimeo.com/*",
+        "*://*.netflix.com/*",
+        "*://open.spotify.com/*",
+        "*://*.facebook.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

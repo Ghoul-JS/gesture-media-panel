@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Gesture Media Panel — Studio Control Center</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg class="brand-glyph" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2"></path>
+            <path d="M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2"></path>
+            <path d="M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8"></path>
+            <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"></path>
+          </svg>
+          <span class="brand-dot" id="brandDot"></span>
+        </div>
+        <div class="brand-copy">
+          <div class="brand-title-row">
+            <h1>Gesture Media Panel</h1>
+            <span class="version-chip">v1.0</span>
+          </div>
+          <p class="subtitle">Local Studio · 100% offline · 127.0.0.1</p>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div class="status-cluster" aria-label="Estado del sistema">
+          <span class="pill pill-neutral" id="healthBadge">Salud: —</span>
+          <span class="pill pill-disconnected" id="wsBadge">Desconectado</span>
+        </div>
+
+        <span class="topbar-divider" aria-hidden="true"></span>
+
+        <label class="switch-control" title="Activa el stream MJPEG bajo demanda para alinear los 21 landmarks">
+          <input type="checkbox" id="previewToggle">
+          <span class="switch-track"></span>
+          <span class="switch-label">Vista Cámara</span>
+        </label>
+
+        <button type="button" class="btn btn-primary" id="cameraToggleBtn">
+          Pausar Cámara
+        </button>
+      </div>
+    </header>
+
+    <div class="alert-banner" id="alertBanner" hidden role="alert">
+      <span class="alert-code" id="alertCode">INFO</span>
+      <span class="alert-msg" id="alertMessage"></span>
+      <button type="button" class="alert-close" id="alertCloseBtn" aria-label="Cerrar aviso">&times;</button>
+    </div>
+
+    <main class="workspace">
+      <!-- Left Column: Studio Viewport + Telemetry Deck -->
+      <section class="column-stage">
+        <div class="card stage-card">
+          <div class="stage-viewport" id="stageViewport">
+            <img id="cameraStream" class="camera-stream" alt="Vista previa de calibración MJPEG" hidden>
+            <canvas id="handCanvas" width="640" height="480" aria-label="Esqueleto de 21 landmarks de mano"></canvas>
+
+            <!-- Subtle studio viewfinder corners -->
+            <span class="vf-corner vf-tl" aria-hidden="true"></span>
+            <span class="vf-corner vf-tr" aria-hidden="true"></span>
+            <span class="vf-corner vf-bl" aria-hidden="true"></span>
+            <span class="vf-corner vf-br" aria-hidden="true"></span>
+
+            <!-- Floating translucent HUD overlays -->
+            <div class="stage-hud-top">
+              <div class="hud-cluster">
+                <span class="fsm-badge fsm-IDLE" id="fsmBadge">IDLE</span>
+                <span class="fsm-badge fsm-ACTIVE_SEEK scrub-pill" id="scrubBadge" hidden>Scrub: +0.0s</span>
+              </div>
+              <div class="hud-cluster">
+                <span class="meta-chip hud-chip" id="mirrorChip">Espejo: ON</span>
+                <span class="meta-chip hud-chip" id="handChip">Sin mano</span>
+              </div>
+            </div>
+
+            <div class="stage-empty-hint" id="stageHint">
+              Mantén <strong>Palma Abierta</strong> para armar el control gestual
+            </div>
+          </div>
+
+          <!-- 5-column Telemetry Deck -->
+          <div class="metrics-grid" aria-label="Telemetría en vivo">
+            <div class="metric-tile">
+              <span class="metric-label">Gesto</span>
+              <strong class="metric-value metric-gesture" id="metricGesture">NONE</strong>
+            </div>
+            <div class="metric-tile">
+              <span class="metric-label">Hold</span>
+              <strong class="metric-value" id="metricHold">0%</strong>
+              <div class="mini-bar"><div class="mini-bar-fill" id="holdBarFill"></div></div>
+            </div>
+            <div class="metric-tile">
+              <span class="metric-label">Pinch</span>
+              <strong class="metric-value" id="metricPinch">—</strong>
+            </div>
+            <div class="metric-tile">
+              <span class="metric-label">FPS</span>
+              <strong class="metric-value"><span id="metricFps">0.0</span><span class="metric-unit">Hz</span></strong>
+            </div>
+            <div class="metric-tile">
+              <span class="metric-label">Latencia</span>
+              <strong class="metric-value"><span id="metricLatency">0.0</span><span class="metric-unit">ms</span></strong>
+            </div>
+          </div>
+        </div>
+
+        <!-- Quick Gesture Reference Strip -->
+        <div class="card gesture-ref-card" aria-label="Referencia rápida de gestos">
+          <div class="gesture-ref-grid">
+            <div class="gesture-ref-item">
+              <span class="ref-dot ref-dot-arm" aria-hidden="true"></span>
+              <div class="ref-text">
+                <span class="ref-trigger">Palma 350ms</span>
+                <span class="ref-action">Armar</span>
+              </div>
+            </div>
+            <div class="gesture-ref-item">
+              <span class="ref-dot ref-dot-vol" aria-hidden="true"></span>
+              <div class="ref-text">
+                <span class="ref-trigger">Pellizco ↕</span>
+                <span class="ref-action">Volumen</span>
+              </div>
+            </div>
+            <div class="gesture-ref-item">
+              <span class="ref-dot ref-dot-seek" aria-hidden="true"></span>
+              <div class="ref-text">
+                <span class="ref-trigger">Pellizco ↔</span>
+                <span class="ref-action">Scrub</span>
+              </div>
+            </div>
+            <div class="gesture-ref-item">
+              <span class="ref-dot ref-dot-media" aria-hidden="true"></span>
+              <div class="ref-text">
+                <span class="ref-trigger">Victoria · Puño · Swipe</span>
+                <span class="ref-action">Media</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column: Control Deck -->
+      <aside class="column-controls">
+        <!-- Card 1: Audio & Now Playing -->
+        <div class="card media-deck-card">
+          <div class="media-audio-section">
+            <div class="card-header">
+              <div class="card-title-group">
+                <h2>Audio &amp; Media</h2>
+                <span class="target-pill" id="effectiveTargetBadge">master</span>
+              </div>
+              <span class="mute-state-pill" id="muteStateLabel">Activo</span>
+            </div>
+
+            <div class="volume-hero">
+              <button type="button" class="btn btn-icon mute-btn" id="muteBtn" title="Silenciar / Activar sonido" aria-label="Silenciar o activar sonido">
+                <span id="muteIcon">🔊</span>
+              </button>
+              <div class="volume-track-wrap">
+                <div class="volume-readout-row">
+                  <span class="volume-pct" id="volumeLabel">50%</span>
+                  <span class="volume-caption">WASAPI</span>
+                </div>
+                <div class="volume-track">
+                  <div class="volume-fill" id="volumeFill"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="now-playing-strip" id="nowPlayingBody">
+            <div class="np-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M9 18V5l12-2v13"></path>
+                <circle cx="6" cy="18" r="3"></circle>
+                <circle cx="18" cy="16" r="3"></circle>
+              </svg>
+            </div>
+            <div class="np-copy">
+              <p class="np-title" id="npTitle">Now Playing no disponible</p>
+              <p class="np-artist" id="npArtist">Control de gestos activo vía Win32 / WASAPI</p>
+            </div>
+            <span class="meta-chip np-status-chip" id="npStatusBadge">UNKNOWN</span>
+          </div>
+        </div>
+
+        <!-- Card 2: Config with Segmented Tabs -->
+        <form class="card config-card" id="configForm" novalidate>
+          <div class="card-header">
+            <h2>Configuración</h2>
+            <span class="meta-chip">config.json</span>
+          </div>
+
+          <div class="segmented-tabs" role="tablist" aria-label="Secciones de configuración">
+            <button type="button" class="seg-tab is-active" role="tab" aria-selected="true" data-config-tab="general">General</button>
+            <button type="button" class="seg-tab" role="tab" aria-selected="false" data-config-tab="gestures">Gestos</button>
+            <button type="button" class="seg-tab" role="tab" aria-selected="false" data-config-tab="sensitivity">Sensibilidad</button>
+            <button type="button" class="seg-tab" role="tab" aria-selected="false" data-config-tab="extension">Extensión</button>
+          </div>
+
+          <div class="tab-panels">
+            <!-- Tab 1: General -->
+            <div class="tab-panel" role="tabpanel" data-config-panel="general">
+              <div class="field-row">
+                <label class="field-label" for="audioTargetSelect">Target de Audio (WASAPI)</label>
+                <div class="inline-select">
+                  <select id="audioTargetSelect" name="target_app">
+                    <option value="master">System Master (Global)</option>
+                  </select>
+                  <button type="button" class="btn btn-icon-sm" id="refreshSessionsBtn" title="Refrescar sesiones de audio" aria-label="Refrescar sesiones de audio">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+                      <path d="M3 3v5h5"></path>
+                      <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+                      <path d="M16 16h5v5"></path>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="toggle-list">
+                <label class="toggle-row">
+                  <div class="toggle-copy">
+                    <span class="toggle-title">Fallback automático a Master</span>
+                    <span class="toggle-desc">Usa el volumen global si la app objetivo no reproduce audio</span>
+                  </div>
+                  <span class="mini-switch">
+                    <input type="checkbox" id="fallbackToMaster" name="fallback_to_master" checked>
+                    <span class="mini-switch-track"></span>
+                  </span>
+                </label>
+
+                <label class="toggle-row">
+                  <div class="toggle-copy">
+                    <span class="toggle-title">Espejar eje X</span>
+                    <span class="toggle-desc">Invierte la cámara horizontalmente (<code>mirror_x</code>)</span>
+                  </div>
+                  <span class="mini-switch">
+                    <input type="checkbox" id="mirrorX" name="mirror_x" checked>
+                    <span class="mini-switch-track"></span>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <!-- Tab 2: Gestos -->
+            <div class="tab-panel" role="tabpanel" data-config-panel="gestures" hidden>
+              <div class="mapping-grid">
+                <div class="map-row">
+                  <label class="map-label" for="mapVictory">
+                    <span class="map-icon" aria-hidden="true">✌️</span>
+                    <span class="map-name">VICTORY</span>
+                  </label>
+                  <select id="mapVictory" data-gesture="VICTORY"></select>
+                </div>
+                <div class="map-row">
+                  <label class="map-label" for="mapFist">
+                    <span class="map-icon" aria-hidden="true">✊</span>
+                    <span class="map-name">CLOSED_FIST</span>
+                  </label>
+                  <select id="mapFist" data-gesture="CLOSED_FIST"></select>
+                </div>
+                <div class="map-row">
+                  <label class="map-label" for="mapSwipeRight">
+                    <span class="map-icon" aria-hidden="true">👉</span>
+                    <span class="map-name">SWIPE_RIGHT</span>
+                  </label>
+                  <select id="mapSwipeRight" data-gesture="SWIPE_RIGHT"></select>
+                </div>
+                <div class="map-row">
+                  <label class="map-label" for="mapSwipeLeft">
+                    <span class="map-icon" aria-hidden="true">👈</span>
+                    <span class="map-name">SWIPE_LEFT</span>
+                  </label>
+                  <select id="mapSwipeLeft" data-gesture="SWIPE_LEFT"></select>
+                </div>
+                <div class="map-row">
+                  <label class="map-label" for="mapPalmTap">
+                    <span class="map-icon" aria-hidden="true">🖐️</span>
+                    <span class="map-name">OPEN_PALM_TAP</span>
+                  </label>
+                  <select id="mapPalmTap" data-gesture="OPEN_PALM_TAP"></select>
+                </div>
+              </div>
+            </div>
+
+            <!-- Tab 3: Sensibilidad -->
+            <div class="tab-panel" role="tabpanel" data-config-panel="sensitivity" hidden>
+              <div class="slider-group">
+                <h3 class="slider-group-title">Activación y Pellizco</h3>
+
+                <div class="slider-field">
+                  <div class="slider-head">
+                    <label for="wakeHoldMs">Hold Clutch <code>wake_hold_ms</code></label>
+                    <output id="wakeHoldMsOut">350 ms</output>
+                  </div>
+                  <input type="range" id="wakeHoldMs" min="100" max="1000" step="25" value="350">
+                </div>
+
+                <div class="slider-field">
+                  <div class="slider-head">
+                    <label for="pinchEnter">Pinch Entrada <code>pinch_enter</code></label>
+                    <output id="pinchEnterOut">0.32</output>
+                  </div>
+                  <input type="range" id="pinchEnter" min="0.10" max="0.60" step="0.01" value="0.32">
+                </div>
+
+                <div class="slider-field">
+                  <div class="slider-head">
+                    <label for="pinchExit">Pinch Salida <code>pinch_exit</code></label>
+                    <output id="pinchExitOut">0.48</output>
+                  </div>
+                  <input type="range" id="pinchExit" min="0.20" max="0.90" step="0.01" value="0.48">
+                </div>
+
+                <div class="slider-field">
+                  <div class="slider-head">
+                    <label for="swipeMinDx">Distancia Swipe <code>swipe_min_dx</code></label>
+                    <output id="swipeMinDxOut">0.18</output>
+                  </div>
+                  <input type="range" id="swipeMinDx" min="0.08" max="0.40" step="0.01" value="0.18">
+                </div>
+              </div>
+
+              <div class="slider-group">
+                <h3 class="slider-group-title">Volumen y Scrub</h3>
+
+                <div class="slider-field">
+                  <div class="slider-head">
+                    <label for="deadzoneY">Zona Muerta <code>deadzone_y</code></label>
+                    <output id="deadzoneYOut">0.015</output>
+                  </div>
+                  <input type="range" id="deadzoneY" min="0.000" max="0.060" step="0.005" value="0.015">
+                </div>
+
+                <div class="slider-field">
+                  <div class="slider-head">
+                    <label for="verticalSpan">Recorrido Volumen <code>vertical_span</code></label>
+                    <output id="verticalSpanOut">0.35</output>
+                  </div>
+                  <input type="range" id="verticalSpan" min="0.15" max="0.70" step="0.01" value="0.35">
+                </div>
+
+                <div class="slider-field">
+                  <div class="slider-head">
+                    <label for="seekScrubSpanSeconds" title="Cuántos segundos recorre un arrastre horizontal completo">Rango Scrub <code>seek_scrub_span_seconds</code></label>
+                    <output id="seekScrubSpanSecondsOut">60 s</output>
+                  </div>
+                  <input type="range" id="seekScrubSpanSeconds" min="10" max="180" step="5" value="60">
+                </div>
+
+                <div class="slider-field">
+                  <div class="slider-head">
+                    <label for="seekHorizontalSpan">Ancho Scrub <code>seek_horizontal_span</code></label>
+                    <output id="seekHorizontalSpanOut">0.35</output>
+                  </div>
+                  <input type="range" id="seekHorizontalSpan" min="0.15" max="0.65" step="0.05" value="0.35">
+                </div>
+              </div>
+            </div>
+
+            <!-- Tab 4: Extensión -->
+            <div class="tab-panel" role="tabpanel" data-config-panel="extension" hidden>
+              <div class="ext-status-card">
+                <span class="ext-status-dot" id="extTabDot" aria-hidden="true"></span>
+                <div class="ext-status-copy">
+                  <span class="ext-status-label">Puente del Navegador (MV3)</span>
+                  <strong class="ext-status-value" id="extTabStatus">Desconectada</strong>
+                </div>
+              </div>
+
+              <div class="field-row">
+                <label class="field-label" for="extensionOrigins">Orígenes autorizados <code>allowed_extension_origins</code></label>
+                <input
+                  type="text"
+                  class="text-input"
+                  id="extensionOrigins"
+                  name="allowed_extension_origins"
+                  placeholder="chrome-extension://tu-id-de-extension"
+                  autocomplete="off"
+                  spellcheck="false"
+                >
+                <p class="field-helper">
+                  Pega el ID o URL de la extensión Chrome/Edge separado por comas para habilitar scrub continuo.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div class="config-footer">
+            <p class="form-feedback" id="configFeedback" role="status"></p>
+            <div class="config-actions">
+              <button type="submit" class="btn btn-primary" id="saveConfigBtn">
+                Guardar cambios
+              </button>
+              <button type="button" class="btn btn-ghost" id="resetConfigBtn">
+                Restaurar
+              </button>
+            </div>
+          </div>
+        </form>
+
+        <!-- Card 3: Recent Activity -->
+        <div class="card feed-card">
+          <div class="card-header">
+            <h2>Actividad Reciente</h2>
+            <span class="meta-chip" id="extBadge">Extensión Fase 2: desconectada</span>
+          </div>
+          <ul class="event-feed" id="eventFeed">
+            <li class="event-empty">Esperando gestos confirmados…</li>
+          </ul>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

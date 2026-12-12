@@ -1,0 +1,85 @@
+# DAG State for OpenSpec Change
+project: gesture-media-panel
+change: gesture-media-panel-mvp
+artifact_store: openspec
+updated_at: "2026-12-12T00:22:00Z"
+
+phases:
+  init: done
+  explore: done
+  proposal: done
+  spec: done
+  design: done
+  tasks: done
+  apply: in_progress
+  verify: partial
+  archive: pending
+
+apply_progress:
+  completed_phases:
+    - phase_1_bootstrap
+    - phase_2_domain_and_ports
+    - phase_3_vision_pipeline
+    - phase_4_windows_control_and_dispatcher
+    - phase_5_persistence_web_tray_and_main
+  in_progress_phases:
+    - phase_6_integration_docs_and_hw_validation
+  completed_tasks:
+    - "1.1"
+    - "1.2"
+    - "1.3"
+    - "1.4"
+    - "1.5"
+    - "2.1"
+    - "2.2"
+    - "2.3"
+    - "2.4"
+    - "2.5"
+    - "2.6"
+    - "2.7"
+    - "3.1"
+    - "3.2"
+    - "3.3"
+    - "3.4"
+    - "3.5"
+    - "4.1"
+    - "4.2"
+    - "4.3"
+    - "4.4"
+    - "4.5"
+    - "5.1"
+    - "5.2"
+    - "5.3"
+    - "5.4"
+    - "5.5"
+    - "5.6"
+    - "5.7"
+    - "6.1"
+    - "6.2"
+    - "6.4"
+  pending_tasks:
+    - "6.3" # Physical Windows 11 hardware validation (real webcam, model download, Bluetooth hot-swap, 10-min Midas Touch)
+  next_phase: hardware_validation_6_3_then_archive
+
+verification_summary:
+  pytest: "238 passed, 0 failed (10.69s)"
+  ruff: "0 errors (All checks passed)"
+  loopback_smoke_test: "passed (port 8769, GET / 200, GET /api/status 200 PAUSED, GET /api/camera/stream 503, clean shutdown 0.547s exit 0)"
+  privacy_security_audit: "passed (0 cv2.imwrite, 0 frame disk saves, 0 0.0.0.0 binds, 0 CORS wildcard, 0 mp.solutions, 0 non-stdlib domain imports, sizeof(INPUT)==40)"
+  physical_hardware_checklist: "pending (Task 6.3 — HW-01..HW-09)"
+
+artifacts:
+  config: openspec/config.yaml
+  project: openspec/project.md
+  explore: openspec/changes/gesture-media-panel-mvp/explore.md
+  proposal: openspec/changes/gesture-media-panel-mvp/proposal.md
+  specs:
+    vision: openspec/changes/gesture-media-panel-mvp/specs/vision/spec.md
+    gestures: openspec/changes/gesture-media-panel-mvp/specs/gestures/spec.md
+    windows-control: openspec/changes/gesture-media-panel-mvp/specs/windows-control/spec.md
+    panel-and-tray: openspec/changes/gesture-media-panel-mvp/specs/panel-and-tray/spec.md
+  design: openspec/changes/gesture-media-panel-mvp/design.md
+  tasks: openspec/changes/gesture-media-panel-mvp/tasks.md
+  verify_report: openspec/changes/gesture-media-panel-mvp/verify-report.md
+  state: openspec/changes/gesture-media-panel-mvp/state.yaml
+  readme: README.md

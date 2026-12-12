@@ -1,0 +1,46 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# MediaPipe model binaries and partial downloads (never commit models)
+*.task
+*.part
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Packaging artifacts
+build/
+dist/
+*.egg-info/
+
+# Local runtime config / temporary files / backups
+config.json
+*.tmp
+*.tmp.*
+*.bak
+*.corrupt.*
+
+# Captured frames / media (privacy: must never be stored or committed)
+*.jpg
+*.jpeg
+*.png
+*.mp4
+*.avi
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# AI / Agent tooling
+.kilo/

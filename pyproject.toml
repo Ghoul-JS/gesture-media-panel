@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gesture-media-panel"
+version = "0.1.0"
+description = "Local Windows 10/11 hand-gesture media controller with Hexagonal Architecture, MediaPipe Tasks, WASAPI audio control, and FastAPI/WebSocket calibration panel."
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "mediapipe",
+    "opencv-python-headless",
+    "numpy",
+    "pycaw",
+    "comtypes",
+    "fastapi",
+    "uvicorn[standard]",
+    "pydantic>=2.0",
+    "pystray",
+    "Pillow",
+]
+
+[project.optional-dependencies]
+smtc = [
+    "winrt-Windows.Media.Control",
+    "winrt-runtime",
+]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+    "httpx",
+    "ruff",
+]
+
+[project.scripts]
+gesture-media-panel = "gesture_media_panel.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+gesture_media_panel = ["adapters/web/static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]

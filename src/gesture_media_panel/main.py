@@ -1,0 +1,459 @@
+"""Composition Root for Gesture Media Panel: DI wiring, 4-thread runtime, and clean shutdown."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import logging
+import os
+import signal
+import threading
+import time
+from collections.abc import Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from gesture_media_panel.runtime_guard import ensure_supported_python
+
+logger = logging.getLogger(__name__)
+
+
+def configure_mplconfigdir(*, app_data_dir: Path | None = None) -> Path:
+    """Set MPLCONFIGDIR inside %LOCALAPPDATA% before MediaPipe initializes."""
+    from gesture_media_panel.adapters.persistence import resolve_app_data_dir
+
+    base_dir = app_data_dir if app_data_dir is not None else resolve_app_data_dir()
+    mpl_dir = base_dir / "mplconfig"
+    try:
+        mpl_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logger.debug("Could not pre-create MPLCONFIGDIR %s: %s", mpl_dir, exc)
+    os.environ.setdefault("MPLCONFIGDIR", str(mpl_dir))
+    return Path(os.environ["MPLCONFIGDIR"])
+
+
+def _configure_logging(level_name: str) -> None:
+    level = getattr(logging, level_name.upper(), logging.INFO)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(threadName)s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+
+class ApplicationRuntime:
+    """Coordinates startup and strictly ordered shutdown (< 3 s) across all 4 threads."""
+
+    def __init__(
+        self,
+        *,
+        config_repository: Any,
+        telemetry_hub: Any,
+        audio_worker: Any,
+        command_dispatcher: Any,
+        vision_orchestrator: Any,
+        uvicorn_runner: Any,
+        tray_adapter: Any | None = None,
+        now_playing_provider: Any | None = None,
+        smtc_scrub_worker: Any | None = None,
+        shutdown_event: threading.Event | None = None,
+        now_playing_poll_interval_s: float = 2.0,
+    ) -> None:
+        self.config_repository = config_repository
+        self.telemetry_hub = telemetry_hub
+        self.audio_worker = audio_worker
+        self.command_dispatcher = command_dispatcher
+        self.vision_orchestrator = vision_orchestrator
+        self.uvicorn_runner = uvicorn_runner
+        self.tray_adapter = tray_adapter
+        self.now_playing_provider = now_playing_provider
+        self.smtc_scrub_worker = smtc_scrub_worker
+        self.shutdown_event = shutdown_event or threading.Event()
+        self._now_playing_poll_interval_s = max(0.5, float(now_playing_poll_interval_s))
+
+        self._lock = threading.Lock()
+        self._started: bool = False
+        self._shutting_down: bool = False
+        self._now_playing_thread: threading.Thread | None = None
+        self._shutdown_thread: threading.Thread | None = None
+
+    @property
+    def is_started(self) -> bool:
+        with self._lock:
+            return self._started
+
+    @property
+    def is_shutdown_requested(self) -> bool:
+        return self.shutdown_event.is_set()
+
+    def start(self) -> None:
+        """Start AudioWorker (COM), UvicornServer, VisionWorker, and optional SMTC poller."""
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+
+        try:
+            self.audio_worker.start()
+            if self.smtc_scrub_worker is not None and getattr(
+                self.smtc_scrub_worker, "is_available", True
+            ):
+                self.smtc_scrub_worker.start()
+            bound_port = self.uvicorn_runner.start()
+            if self.tray_adapter is not None and isinstance(bound_port, int):
+                set_url = getattr(self.tray_adapter, "set_panel_url", None)
+                if callable(set_url):
+                    set_url(f"http://{self.uvicorn_runner.host}:{bound_port}/")
+            self.vision_orchestrator.start()
+            self._start_now_playing_poller()
+        except Exception:
+            self.shutdown()
+            raise
+
+    def _start_now_playing_poller(self) -> None:
+        provider = self.now_playing_provider
+        if provider is None or not getattr(provider, "is_available", False):
+            return
+        self._now_playing_thread = threading.Thread(
+            target=self._now_playing_loop,
+            name="SMTCMetadataPoller",
+            daemon=True,
+        )
+        self._now_playing_thread.start()
+
+    def _now_playing_loop(self) -> None:
+        last_track = None
+        while not self.shutdown_event.is_set():
+            if getattr(self.telemetry_hub, "ws_client_count", 0) > 0:
+                try:
+                    track = self.now_playing_provider.get_now_playing()
+                    if track != last_track:
+                        last_track = track
+                        self.telemetry_hub.publish_now_playing(track)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("SMTC poll iteration skipped: %s", exc)
+            self.shutdown_event.wait(timeout=self._now_playing_poll_interval_s)
+
+    def request_shutdown(self) -> None:
+        """Trigger asynchronous coordinated shutdown safe to call from Tray or signal handlers."""
+        self.shutdown_event.set()
+        with self._lock:
+            if self._shutting_down:
+                return
+            # Run full ordered shutdown on a helper thread so pystray callback returns immediately
+            t = threading.Thread(
+                target=self.shutdown,
+                name="ShutdownCoordinator",
+                daemon=True,
+            )
+            self._shutdown_thread = t
+        t.start()
+
+    def shutdown(self, *, step_timeout_s: float = 1.0) -> float:
+        """Execute strict UI-REQ-10 ordered shutdown: Vision -> Uvicorn -> Audio -> Tray."""
+        with self._lock:
+            if self._shutting_down:
+                return 0.0
+            self._shutting_down = True
+
+        start_s = time.monotonic()
+        self.shutdown_event.set()
+
+        # 1. Stop VisionWorker first (releases hardware webcam via cap.release() & closes tracker)
+        self._safe_call(
+            "VisionOrchestrator.stop",
+            self.vision_orchestrator.stop,
+            timeout_s=step_timeout_s,
+        )
+
+        # 2. Stop UvicornServer (should_exit = True, closes active WS & MJPEG streams)
+        self._safe_call(
+            "UvicornServerRunner.stop",
+            self.uvicorn_runner.stop,
+            timeout_s=step_timeout_s,
+        )
+
+        # 3. Stop AudioWorker COM thread (CoUninitialize()), SMTCScrubWorker, and CommandDispatcher
+        self._safe_call("AudioWorker.stop", self.audio_worker.stop, timeout_s=step_timeout_s)
+        if self.smtc_scrub_worker is not None:
+            self._safe_call(
+                "SMTCScrubWorker.stop",
+                self.smtc_scrub_worker.stop,
+                timeout_s=step_timeout_s,
+            )
+        close_dispatcher = getattr(self.command_dispatcher, "close", None)
+        if callable(close_dispatcher):
+            self._safe_call("CommandDispatcher.close", close_dispatcher)
+
+        # Join optional SMTC poller thread if running
+        np_thread = self._now_playing_thread
+        if (
+            np_thread is not None
+            and np_thread.is_alive()
+            and np_thread is not threading.current_thread()
+        ):
+            np_thread.join(timeout=0.5)
+
+        # 4. Stop pystray System Tray icon last to unwind Main Thread cleanly
+        if self.tray_adapter is not None:
+            self._safe_call("PystrayAdapter.stop", self.tray_adapter.stop)
+
+        elapsed_s = time.monotonic() - start_s
+        logger.info("Gesture Media Panel shutdown completed in %.3fs.", elapsed_s)
+        return elapsed_s
+
+    def run_blocking(self, *, headless: bool = False) -> int:
+        """Start workers, then block on Main Thread (pystray loop or headless wait)."""
+        self.start()
+        try:
+            if headless or self.tray_adapter is None:
+                logger.info(
+                    "Running in headless mode on %s (Ctrl+C to stop).",
+                    getattr(self.uvicorn_runner, "url", "http://127.0.0.1:8765/"),
+                )
+                while not self.shutdown_event.is_set():
+                    self.shutdown_event.wait(timeout=0.25)
+            else:
+                self.tray_adapter.run()
+        except KeyboardInterrupt:
+            logger.info("KeyboardInterrupt received; initiating clean shutdown.")
+        finally:
+            self.shutdown()
+            st = self._shutdown_thread
+            if st is not None and st.is_alive() and st is not threading.current_thread():
+                st.join(timeout=2.5)
+        return 0
+
+    @staticmethod
+    def _safe_call(name: str, fn: Any, **kwargs: Any) -> None:
+        try:
+            if kwargs:
+                try:
+                    fn(**kwargs)
+                    return
+                except TypeError:
+                    pass
+            fn()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Ignoring error during %s: %s", name, exc)
+
+
+def build_application_runtime(
+    *,
+    headless: bool = False,
+    port_override: int | None = None,
+    start_paused: bool = False,
+    auto_port_fallback: bool = False,
+    config_path: str | Path | None = None,
+) -> ApplicationRuntime:
+    """Assemble the production Hexagonal dependency graph."""
+    # 1. Enforce Python >=3.10,<3.13 BEFORE importing mediapipe or adapters
+    ensure_supported_python()
+    # 2. Configure MPLCONFIGDIR before MediaPipe imports matplotlib/font caches
+    configure_mplconfigdir()
+
+    from gesture_media_panel.adapters.persistence import JsonConfigRepository
+    from gesture_media_panel.adapters.tray import PystrayAdapter
+    from gesture_media_panel.adapters.vision import (
+        MediaPipeHandTracker,
+        OpenCVFrameSource,
+        OpenCVMediaPipeVisionSource,
+    )
+    from gesture_media_panel.adapters.web import (
+        ExtensionRegistry,
+        UvicornServerRunner,
+        create_web_app,
+    )
+    from gesture_media_panel.adapters.windows import (
+        AudioWorker,
+        Win32SendInputController,
+        create_now_playing_provider,
+    )
+    from gesture_media_panel.adapters.windows.win32_sendinput import Win32ArrowSeekController
+    from gesture_media_panel.adapters.windows.win_smtc import SMTCScrubWorker
+    from gesture_media_panel.application import (
+        CommandDispatcher,
+        ModelManager,
+        TelemetryHub,
+        VisionOrchestrator,
+    )
+
+    shutdown_event = threading.Event()
+    config_repo = JsonConfigRepository(config_path=config_path)
+    config = config_repo.load()
+    if port_override is not None:
+        config = replace(config, port=int(port_override))
+
+    telemetry_hub = TelemetryHub()
+    audio_worker = AudioWorker(
+        event_publisher=telemetry_hub,
+        initial_target=config.volume.target_app,
+        fallback_to_master=config.volume.fallback_to_master,
+    )
+    media_controller = Win32SendInputController()
+    arrow_seek_controller = Win32ArrowSeekController()
+    now_playing_provider = create_now_playing_provider()
+    smtc_scrub_worker = SMTCScrubWorker(now_playing_provider)
+    command_dispatcher = CommandDispatcher(
+        audio_controller=audio_worker,
+        media_controller=media_controller,
+        smtc_seek_controller=now_playing_provider,
+        arrow_seek_controller=arrow_seek_controller,
+        smtc_scrub_controller=smtc_scrub_worker,
+        config=config,
+        event_publisher=telemetry_hub,
+    )
+
+    model_manager = ModelManager()
+    frame_source = OpenCVFrameSource()
+    hand_tracker = MediaPipeHandTracker()
+    vision_source = OpenCVMediaPipeVisionSource(
+        frame_source=frame_source,
+        hand_tracker=hand_tracker,
+    )
+    vision_orchestrator = VisionOrchestrator(
+        vision_source=vision_source,
+        config=config,
+        model_manager=model_manager,
+        command_dispatcher=command_dispatcher,
+        audio_controller=audio_worker,
+        event_publisher=telemetry_hub,
+        shutdown_event=shutdown_event,
+        start_paused=start_paused,
+    )
+
+    extension_registry = ExtensionRegistry()
+    app = create_web_app(
+        config_repository=config_repo,
+        telemetry_hub=telemetry_hub,
+        vision_orchestrator=vision_orchestrator,
+        audio_controller=audio_worker,
+        command_dispatcher=command_dispatcher,
+        now_playing_provider=now_playing_provider,
+        extension_registry=extension_registry,
+        initial_config=config,
+        port=config.port,
+        shutdown_event=shutdown_event,
+    )
+    web_ctx = app.state.ctx
+    command_dispatcher.set_extension_scrub_controller(web_ctx.extension_bridge)
+    uvicorn_runner = UvicornServerRunner(
+        app,
+        host=config.host,
+        port=config.port,
+        auto_port_fallback=auto_port_fallback,
+    )
+
+    tray_adapter: PystrayAdapter | None = None
+    runtime_holder: list[ApplicationRuntime] = []
+
+    if not headless:
+
+        def _tray_toggle_camera() -> bool:
+            return web_ctx.set_camera_enabled(None)
+
+        def _tray_select_target(target_app: str) -> None:
+            web_ctx.select_audio_target(target_app)
+
+        def _tray_exit() -> None:
+            if runtime_holder:
+                runtime_holder[0].request_shutdown()
+            else:
+                shutdown_event.set()
+
+        tray_adapter = PystrayAdapter(
+            panel_url=uvicorn_runner.url,
+            on_toggle_camera=_tray_toggle_camera,
+            is_camera_enabled=lambda: vision_orchestrator.camera_enabled,
+            get_audio_sessions=lambda: audio_worker.list_sessions(force_refresh=True),
+            get_configured_audio_target=lambda: web_ctx.config.volume.target_app,
+            on_select_audio_target=_tray_select_target,
+            on_exit=_tray_exit,
+            initial_health=vision_orchestrator.health,
+            initial_fsm_state=vision_orchestrator.fsm_state,
+        )
+        telemetry_hub.add_state_listener(tray_adapter.update_state)
+
+    runtime = ApplicationRuntime(
+        config_repository=config_repo,
+        telemetry_hub=telemetry_hub,
+        audio_worker=audio_worker,
+        command_dispatcher=command_dispatcher,
+        vision_orchestrator=vision_orchestrator,
+        uvicorn_runner=uvicorn_runner,
+        tray_adapter=tray_adapter,
+        now_playing_provider=now_playing_provider,
+        smtc_scrub_worker=smtc_scrub_worker,
+        shutdown_event=shutdown_event,
+    )
+    runtime_holder.append(runtime)
+    return runtime
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="gesture-media-panel",
+        description="Local Windows hand-gesture media controller (Hexagonal MVP).",
+    )
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run without Windows System Tray icon (useful for diagnostics and CLI sessions).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Override loopback HTTP/WebSocket port (default from config.json: 8765).",
+    )
+    parser.add_argument(
+        "--start-paused",
+        action="store_true",
+        help="Start with camera paused (webcam handle not acquired until resumed).",
+    )
+    parser.add_argument(
+        "--auto-port-fallback",
+        action="store_true",
+        help="Probe subsequent loopback ports if configured port is already in use.",
+    )
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help="Logging verbosity (default: INFO).",
+    )
+    return parser
+
+
+def _install_signal_handlers(runtime: ApplicationRuntime) -> None:
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        logger.info("Signal %s received; initiating coordinated shutdown.", signum)
+        runtime.request_shutdown()
+
+    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            with contextlib.suppress(ValueError, OSError):
+                # Signal handlers can only be registered on the Main Thread
+                signal.signal(sig, _handle_signal)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Application CLI entrypoint."""
+    ensure_supported_python()
+    args = _build_arg_parser().parse_args(argv)
+    _configure_logging(args.log_level)
+
+    runtime = build_application_runtime(
+        headless=args.headless,
+        port_override=args.port,
+        start_paused=args.start_paused,
+        auto_port_fallback=args.auto_port_fallback,
+    )
+    _install_signal_handlers(runtime)
+    return runtime.run_blocking(headless=args.headless)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

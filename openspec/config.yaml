@@ -1,0 +1,41 @@
+# openspec/config.yaml
+schema: spec-driven
+
+project: gesture-media-panel
+change_active: gesture-media-panel-mvp
+
+context: |
+  OS: Windows 11 (Microsoft Windows NT 10.0.26300.0, 64-bit AMD64)
+  Python: 3.10.4 (64-bit AMD64, compatible con wheels MediaPipe cp310-win_amd64; >=3.10,<3.13)
+  Tech stack: Python + MediaPipe Tasks (HandLandmarker) + opencv-python-headless + pycaw (WASAPI) + Win32 SendInput (ctypes) + optional WinRT SMTC + FastAPI/WebSocket + Vanilla HTML5/Canvas + pystray
+  Architecture: Hexagonal Architecture (Ports & Adapters) con dominio puro libre de frameworks/OS
+  Testing: pytest + pytest-asyncio (unit tests deterministas con fixtures de 21 landmarks + adapters mockeados)
+  Style: Python type hints estrictos, ruff para lint/format, conventional commits
+
+rules:
+  proposal:
+    - Definir alcance estricto del MVP y excluir explícitamente features de Fase 2 (extensión Chrome/Edge)
+    - Incluir plan de rollback y criterios de éxito medibles (RAM, CPU, latencia, tasa de falsos positivos)
+  specs:
+    - Usar formato Given/When/Then para todos los escenarios verificables
+    - Usar palabras clave RFC 2119 (MUST, SHALL, SHOULD, MAY)
+    - Cubrir comportamiento de FSM, calibración de gestos, seguridad local (Origin check), liberación de webcam y manejo de COM en pycaw
+  design:
+    - Incluir diagramas de secuencia (Mermaid) para el pipeline de visión, control de audio y WebSocket
+    - Documentar decisiones arquitectónicas (ADRs) con alternativas y tradeoffs
+    - Definir explícitamente contratos de Ports (Python Protocols) y esquema JSON versionado del WebSocket
+  tasks:
+    - Agrupar por fase de implementación con numeración jerárquica
+    - Mantener tareas atómicas y testeables de forma independiente
+    - Incluir setup de .venv apuntando explícitamente a Python 3.10.4 (evitando Python 3.14)
+  apply:
+    - Respetar estrictamente límites de Arquitectura Hexagonal (domain/ sin imports de cv2, mediapipe, pycaw, ctypes ni fastapi)
+    - Seguir patrones de concurrencia seguros para COM en Windows
+    tdd: false
+    test_command: "pytest"
+  verify:
+    test_command: "pytest"
+    build_command: ""
+    coverage_threshold: 0
+  archive:
+    - Verificar que todos los requisitos críticos estén cubiertos antes de fusionar deltas a openspec/specs/

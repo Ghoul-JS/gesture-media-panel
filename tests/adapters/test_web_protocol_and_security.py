@@ -1,0 +1,815 @@
+"""Tests for FastAPI server, WS v1.0 protocol, CSWSH Origin guard, and MJPEG (UI-REQ-01..07)."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+from starlette.testclient import TestClient
+
+from gesture_media_panel.adapters.persistence import JsonConfigRepository
+from gesture_media_panel.adapters.web import (
+    ExtensionRegistry,
+    UvicornServerRunner,
+    create_web_app,
+    is_origin_allowed,
+)
+from gesture_media_panel.adapters.web.extension_bridge import WebSocketExtensionBridge
+from gesture_media_panel.adapters.web.protocol import (
+    ConfigUpdatePayload,
+    apply_config_patch,
+)
+from gesture_media_panel.application.telemetry_hub import TelemetryHub
+from gesture_media_panel.domain.models import (
+    AppConfig,
+    AudioSessionInfo,
+    AudioState,
+    FSMState,
+    GestureType,
+    MediaCommand,
+    NowPlayingTrack,
+    SystemHealthState,
+)
+
+
+class FakeVisionOrchestrator:
+    def __init__(self, config: AppConfig) -> None:
+        self.config = config
+        self.health = SystemHealthState.OK
+        self.fsm_state = FSMState.IDLE
+        self.camera_enabled = True
+        self.config_updates: list[AppConfig] = []
+
+    def pause(self) -> None:
+        self.camera_enabled = False
+        self.health = SystemHealthState.PAUSED
+        self.fsm_state = FSMState.DISABLED
+
+    def resume(self) -> None:
+        self.camera_enabled = True
+        self.health = SystemHealthState.OK
+        self.fsm_state = FSMState.IDLE
+
+    def toggle_pause(self) -> bool:
+        if self.camera_enabled:
+            self.pause()
+        else:
+            self.resume()
+        return self.camera_enabled
+
+    def update_config(self, config: AppConfig) -> None:
+        self.config = config
+        self.config_updates.append(config)
+
+
+class FakeAudioController:
+    def __init__(self) -> None:
+        self.sessions: tuple[AudioSessionInfo, ...] = (
+            AudioSessionInfo("chrome.exe", "Google Chrome", 0.65, False, True),
+            AudioSessionInfo("spotify.exe", "Spotify", 0.80, False, False),
+        )
+        self.state = AudioState(
+            configured_target="master",
+            effective_target="master",
+            volume=0.50,
+            muted=False,
+            available_sessions=self.sessions,
+        )
+
+    def start(self) -> None:
+        return None
+
+    def stop(self) -> None:
+        return None
+
+    def set_volume(
+        self,
+        level_scalar: float,
+        target_app: str,
+        *,
+        fallback_to_master: bool = True,
+    ) -> None:
+        self.state = AudioState(
+            configured_target=target_app,
+            effective_target=target_app,
+            volume=level_scalar,
+            muted=self.state.muted,
+            available_sessions=self.sessions,
+        )
+
+    def toggle_mute(self, target_app: str, *, fallback_to_master: bool = True) -> None:
+        self.state = AudioState(
+            configured_target=target_app,
+            effective_target=target_app,
+            volume=self.state.volume,
+            muted=not self.state.muted,
+            available_sessions=self.sessions,
+        )
+
+    def set_mute(self, muted: bool, target_app: str, *, fallback_to_master: bool = True) -> None:
+        self.state = AudioState(
+            configured_target=target_app,
+            effective_target=target_app,
+            volume=self.state.volume,
+            muted=muted,
+            available_sessions=self.sessions,
+        )
+
+    def select_target(self, target_app: str, *, fallback_to_master: bool = True) -> AudioState:
+        self.state = AudioState(
+            configured_target=target_app,
+            effective_target=target_app,
+            volume=self.state.volume,
+            muted=self.state.muted,
+            available_sessions=self.sessions,
+        )
+        return self.state
+
+    def get_state(self) -> AudioState:
+        return self.state
+
+    def list_sessions(self, *, force_refresh: bool = False) -> tuple[AudioSessionInfo, ...]:
+        return self.sessions
+
+
+class FakeCommandDispatcher:
+    def __init__(self, audio: FakeAudioController) -> None:
+        self.audio = audio
+        self.updated_configs: list[AppConfig] = []
+        self.scrub_controllers: list[Any] = []
+
+    def update_config(self, config: AppConfig) -> None:
+        self.updated_configs.append(config)
+
+    def set_extension_scrub_controller(self, controller: Any) -> None:
+        self.scrub_controllers.append(controller)
+
+    def select_audio_target(
+        self,
+        target_app: str,
+        *,
+        fallback_to_master: bool | None = None,
+    ) -> AudioState:
+        return self.audio.select_target(
+            target_app,
+            fallback_to_master=True if fallback_to_master is None else fallback_to_master,
+        )
+
+
+class FakeNowPlayingProvider:
+    def __init__(self, available: bool = False) -> None:
+        self._available = available
+
+    @property
+    def is_available(self) -> bool:
+        return self._available
+
+    def get_now_playing(self) -> NowPlayingTrack:
+        if not self._available:
+            return NowPlayingTrack("", "", "", "UNKNOWN", available=False)
+        return NowPlayingTrack("Lofi Beats", "Lofi Girl", "chrome.exe", "PLAYING", available=True)
+
+
+def _build_test_stack(
+    tmp_path: Path,
+    *,
+    allowed_extension_origins: tuple[str, ...] = (),
+    smtc_available: bool = False,
+) -> tuple[
+    Any,
+    JsonConfigRepository,
+    TelemetryHub,
+    FakeVisionOrchestrator,
+    FakeAudioController,
+    FakeCommandDispatcher,
+]:
+    repo = JsonConfigRepository(config_path=tmp_path / "config.json")
+    cfg = AppConfig(allowed_extension_origins=allowed_extension_origins)
+    repo.save(cfg)
+
+    hub = TelemetryHub()
+    vision = FakeVisionOrchestrator(cfg)
+    audio = FakeAudioController()
+    dispatcher = FakeCommandDispatcher(audio)
+    now_playing = FakeNowPlayingProvider(available=smtc_available)
+
+    app = create_web_app(
+        config_repository=repo,
+        telemetry_hub=hub,
+        vision_orchestrator=vision,
+        audio_controller=audio,
+        command_dispatcher=dispatcher,
+        now_playing_provider=now_playing,
+        extension_registry=ExtensionRegistry(),
+        initial_config=cfg,
+        port=8765,
+        mjpeg_frame_timeout_s=0.1,
+    )
+    return app, repo, hub, vision, audio, dispatcher
+
+
+# ---------------------------------------------------------------------------
+# UI-REQ-01 & UI-REQ-02: Loopback binding, CORS, and Origin CSWSH Guard
+# ---------------------------------------------------------------------------
+
+
+def test_origin_guard_accepts_exact_local_and_allowlisted_extensions_only() -> None:
+    assert is_origin_allowed("http://127.0.0.1:8765", 8765) is True
+    assert is_origin_allowed("http://localhost:8765", 8765) is True
+    assert (
+        is_origin_allowed(
+            "chrome-extension://abcdefghijklmnop",
+            8765,
+            ("chrome-extension://abcdefghijklmnop",),
+        )
+        is True
+    )
+
+    # Rejected cases
+    for bad in (
+        None,
+        "",
+        "null",
+        "*",
+        "https://evil.example",
+        "http://127.0.0.1:9999",
+        "http://localhost:3000",
+        "http://127.0.0.1:8765/",
+        "https://127.0.0.1:8765",
+        "chrome-extension://not-in-allowlist",
+    ):
+        assert is_origin_allowed(bad, 8765, ("chrome-extension://abcdefghijklmnop",)) is False
+
+
+def test_uvicorn_runner_refuses_non_loopback_host(tmp_path: Path) -> None:
+    app, *_ = _build_test_stack(tmp_path)
+    with pytest.raises(ValueError, match="non-loopback"):
+        UvicornServerRunner(app, host="0.0.0.0", port=8765)
+
+
+def test_rest_status_never_emits_wildcard_cors_header(tmp_path: Path) -> None:
+    app, *_ = _build_test_stack(tmp_path)
+    client = TestClient(app)
+
+    resp = client.get("/api/status", headers={"Origin": "https://evil.example"})
+    assert resp.status_code == 200
+    assert resp.headers.get("access-control-allow-origin") != "*"
+    assert resp.headers.get("access-control-allow-origin") is None
+
+    body = resp.json()
+    assert body["health"] == "OK"
+    assert body["fsm_state"] == "IDLE"
+    assert body["ws_clients"] == 0
+    assert body["mjpeg_subscribers"] == 0
+
+
+def test_ws_rejects_cswsh_origins_with_403_and_zero_registered_clients(tmp_path: Path) -> None:
+    app, _, hub, *_ = _build_test_stack(tmp_path)
+    client = TestClient(app)
+
+    for headers in (
+        {"Origin": "https://malicious-site.example"},
+        {"Origin": "http://localhost:3000"},
+        {"Origin": "null"},
+        {},  # Missing Origin header
+    ):
+        with pytest.raises(Exception) as exc_info, client.websocket_connect(
+            "/ws/v1", headers=headers
+        ):
+            pass
+        status_code = getattr(exc_info.value, "status_code", None)
+        ws_code = getattr(exc_info.value, "code", None)
+        assert status_code == 403 or ws_code == 1008
+        assert hub.ws_client_count == 0
+
+
+# ---------------------------------------------------------------------------
+# UI-REQ-03: Protocol v1.0 Handshake, Extension Register, Version Validation
+# ---------------------------------------------------------------------------
+
+
+def test_ws_client_hello_handshake_returns_ack_snapshot_and_now_playing(tmp_path: Path) -> None:
+    app, _, hub, *_ = _build_test_stack(tmp_path, smtc_available=True)
+    client = TestClient(app)
+
+    with client.websocket_connect(
+        "/ws/v1",
+        headers={"Origin": "http://127.0.0.1:8765"},
+    ) as ws:
+        ws.send_json(
+            {
+                "v": "1.0",
+                "type": "client/hello",
+                "ts": 1000,
+                "source": "panel",
+                "payload": {
+                    "role": "panel",
+                    "subscribe": [
+                        "telemetry/landmarks",
+                        "event/gesture",
+                        "state/snapshot",
+                        "media/now_playing",
+                    ],
+                },
+            }
+        )
+        ack = ws.receive_json()
+        snapshot = ws.receive_json()
+        now_playing = ws.receive_json()
+
+        assert ack["v"] == "1.0"
+        assert ack["type"] == "server/ack"
+        assert ack["source"] == "core"
+        assert ack["payload"]["role"] == "panel"
+        assert ack["payload"]["protocol_version"] == "1.0"
+
+        assert snapshot["type"] == "state/snapshot"
+        assert snapshot["payload"]["health"] == "OK"
+        assert snapshot["payload"]["extension_connected"] is False
+        assert snapshot["payload"]["config"]["schema_version"] == 1
+
+        assert now_playing["type"] == "media/now_playing"
+        assert now_playing["payload"]["available"] is True
+        assert now_playing["payload"]["title"] == "Lofi Beats"
+        assert hub.has_telemetry_subscribers() is True
+
+    # After close, subscriber counts return cleanly to 0
+    assert hub.ws_client_count == 0
+    assert hub.has_telemetry_subscribers() is False
+
+
+def test_ws_extension_register_phase2_hook_updates_snapshot(tmp_path: Path) -> None:
+    ext_origin = "chrome-extension://gmpphase2testid"
+    app, *_ = _build_test_stack(tmp_path, allowed_extension_origins=(ext_origin,))
+    client = TestClient(app)
+
+    with client.websocket_connect("/ws/v1", headers={"Origin": ext_origin}) as ws:
+        ws.send_json(
+            {
+                "v": "1.0",
+                "type": "extension/register",
+                "ts": 2000,
+                "source": "browser_extension",
+                "payload": {
+                    "role": "browser_extension",
+                    "extension_id": "gmp-chrome-mv3",
+                    "version": "0.1.0",
+                    "capabilities": ["PLAY_PAUSE", "SEEK_FORWARD"],
+                    "hosts": ["youtube.com"],
+                },
+            }
+        )
+        ack = ws.receive_json()
+        snapshot = ws.receive_json()
+
+        assert ack["type"] == "server/ack"
+        assert ack["payload"]["role"] == "browser_extension"
+        assert ack["payload"]["capabilities"] == ["PLAY_PAUSE", "SEEK_FORWARD"]
+
+        assert snapshot["type"] == "state/snapshot"
+        assert snapshot["payload"]["extension_connected"] is True
+        assert snapshot["payload"]["extension_capabilities"] == ["PLAY_PAUSE", "SEEK_FORWARD"]
+
+    # After disconnect, /api/status reflects extension_connected == False
+    status = client.get("/api/status").json()
+    assert status["extension_connected"] is False
+
+
+def test_ws_unsupported_version_and_invalid_config_return_structured_errors(
+    tmp_path: Path,
+) -> None:
+    app, repo, *_ = _build_test_stack(tmp_path)
+    client = TestClient(app)
+
+    with client.websocket_connect(
+        "/ws/v1",
+        headers={"Origin": "http://localhost:8765"},
+    ) as ws:
+        # 1. Unsupported protocol version "9.9"
+        ws.send_json(
+            {
+                "v": "9.9",
+                "type": "client/hello",
+                "ts": 1000,
+                "source": "panel",
+                "payload": {"role": "panel"},
+            }
+        )
+        err_ver = ws.receive_json()
+        assert err_ver["v"] == "1.0"
+        assert err_ver["type"] == "error/status"
+        assert err_ver["payload"]["code"] == "UNSUPPORTED_VERSION"
+
+        # 2. Malformed JSON
+        ws.send_text("{not-valid-json")
+        err_json = ws.receive_json()
+        assert err_json["type"] == "error/status"
+        assert err_json["payload"]["code"] == "INVALID_SCHEMA"
+
+        # 3. Invalid config/update (pinch_enter > pinch_exit)
+        ws.send_json(
+            {
+                "v": "1.0",
+                "type": "config/update",
+                "ts": 1100,
+                "source": "panel",
+                "payload": {
+                    "thresholds": {"pinch_enter": 0.60, "pinch_exit": 0.30},
+                },
+            }
+        )
+        err_cfg = ws.receive_json()
+        assert err_cfg["type"] == "error/status"
+        assert err_cfg["payload"]["code"] == "CONFIG_INVALID"
+        # Disk config must remain untouched
+        assert repo.load().thresholds.pinch_enter == 0.32
+
+
+# ---------------------------------------------------------------------------
+# UI-REQ-07: REST Config, Audio Sessions, and Camera Endpoints
+# ---------------------------------------------------------------------------
+
+
+def test_rest_put_config_valid_persists_hot_applies_and_rejects_422(tmp_path: Path) -> None:
+    app, repo, _, vision, _, dispatcher = _build_test_stack(tmp_path)
+    client = TestClient(app)
+
+    # Valid hot-update
+    resp = client.put(
+        "/api/config",
+        json={
+            "camera": {"mirror_x": False},
+            "gesture_map": {"SWIPE_RIGHT": "PREV_TRACK"},
+            "volume": {"target_app": "chrome.exe"},
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["camera"]["mirror_x"] is False
+    assert body["gesture_map"]["SWIPE_RIGHT"] == "PREV_TRACK"
+    assert body["volume"]["target_app"] == "chrome.exe"
+
+    # Verified persisted on disk & applied in-memory
+    persisted = repo.load()
+    assert persisted.camera.mirror_x is False
+    assert persisted.gesture_map[GestureType.SWIPE_RIGHT] == MediaCommand.PREV_TRACK
+    assert len(vision.config_updates) == 1
+    assert len(dispatcher.updated_configs) == 1
+
+    # Invalid invariant -> 422 without modifying memory or disk
+    bad_resp = client.put(
+        "/api/config",
+        json={"thresholds": {"pinch_enter": 0.60, "pinch_exit": 0.30}},
+    )
+    assert bad_resp.status_code == 422
+    assert repo.load().thresholds.pinch_enter == 0.32
+    assert vision.config.thresholds.pinch_enter == 0.32
+
+    # Reset restores defaults
+    reset_resp = client.post("/api/config/reset")
+    assert reset_resp.status_code == 200
+    assert reset_resp.json()["camera"]["mirror_x"] is True
+    assert repo.load().camera.mirror_x is True
+
+
+def test_config_update_payload_accepts_valid_seek_thresholds_and_rejects_out_of_range(
+    tmp_path: Path,
+) -> None:
+    base = AppConfig()
+    patch = ConfigUpdatePayload.model_validate(
+        {
+            "thresholds": {
+                "seek_deadzone_x": 0.05,
+                "seek_axis_dominance": 1.6,
+                "seek_step_dx": 0.08,
+                "seek_min_interval_ms": 300,
+                "seek_step_seconds": 10.0,
+            }
+        }
+    )
+    updated = apply_config_patch(base, patch)
+    assert updated.thresholds.seek_deadzone_x == 0.05
+    assert updated.thresholds.seek_axis_dominance == 1.6
+    assert updated.thresholds.seek_step_dx == 0.08
+    assert updated.thresholds.seek_min_interval_ms == 300
+    assert updated.thresholds.seek_step_seconds == 10.0
+
+    # Also verify end-to-end via REST PUT /api/config
+    app, repo, *_ = _build_test_stack(tmp_path)
+    client = TestClient(app)
+    resp = client.put(
+        "/api/config",
+        json={
+            "thresholds": {
+                "seek_deadzone_x": 0.07,
+                "seek_axis_dominance": 1.8,
+                "seek_step_dx": 0.09,
+                "seek_min_interval_ms": 250,
+                "seek_step_seconds": 15.0,
+            }
+        },
+    )
+    assert resp.status_code == 200
+    persisted = repo.load()
+    assert persisted.thresholds.seek_step_dx == 0.09
+    assert persisted.thresholds.seek_min_interval_ms == 250
+    assert persisted.thresholds.seek_step_seconds == 15.0
+
+    # Out-of-range values must fail schema validation and REST PUT with 422
+    invalid_patches = [
+        {"seek_deadzone_x": 0.0},
+        {"seek_deadzone_x": 0.30},
+        {"seek_axis_dominance": 0.9},
+        {"seek_axis_dominance": 4.5},
+        {"seek_step_dx": 0.005},
+        {"seek_step_dx": 0.35},
+        {"seek_min_interval_ms": 25},
+        {"seek_min_interval_ms": 2500},
+        {"seek_step_seconds": 0.5},
+        {"seek_step_seconds": 65.0},
+    ]
+    for invalid_th in invalid_patches:
+        with pytest.raises(ValidationError):
+            ConfigUpdatePayload.model_validate({"thresholds": invalid_th})
+        bad_resp = client.put("/api/config", json={"thresholds": invalid_th})
+        assert bad_resp.status_code == 422
+
+
+def test_rest_audio_sessions_and_camera_pause_resume_toggle(tmp_path: Path) -> None:
+    app, _, _, vision, *_ = _build_test_stack(tmp_path)
+    client = TestClient(app)
+
+    sessions_resp = client.get("/api/audio/sessions")
+    assert sessions_resp.status_code == 200
+    names = [s["process_name"] for s in sessions_resp.json()["sessions"]]
+    assert names == ["master", "chrome.exe", "spotify.exe"]
+
+    assert client.post("/api/camera/pause").json()["camera_enabled"] is False
+    assert vision.camera_enabled is False
+    assert client.post("/api/camera/resume").json()["camera_enabled"] is True
+    assert vision.camera_enabled is True
+    assert client.post("/api/camera/toggle").json()["camera_enabled"] is False
+
+
+# ---------------------------------------------------------------------------
+# UI-REQ-05 & UI-REQ-06: On-Demand MJPEG Stream & Static Panel Serving
+# ---------------------------------------------------------------------------
+
+
+def test_mjpeg_stream_returns_503_when_paused_and_releases_subscriber_on_close(
+    tmp_path: Path,
+) -> None:
+    app, _, hub, vision, *_ = _build_test_stack(tmp_path)
+    client = TestClient(app)
+
+    # 1. Paused -> 503 Service Unavailable
+    vision.pause()
+    paused_resp = client.get("/api/camera/stream")
+    assert paused_resp.status_code == 503
+    assert hub.mjpeg_subscribers == 0
+
+    # 2. Active -> streams valid multipart JPEG and resets mjpeg_subscribers to 0 in finally
+    vision.resume()
+
+    def push_then_pause() -> None:
+        # Wait briefly until stream acquires preview subscriber
+        for _ in range(100):
+            if hub.mjpeg_subscribers > 0:
+                break
+            threading.Event().wait(0.01)
+        hub.publish_preview_jpeg(b"\xff\xd8\xff\xe0FAKEJPEG\xff\xd9", 1000)
+        threading.Event().wait(0.05)
+        vision.pause()
+        hub.jpeg_slot.wake_all()
+
+    feeder = threading.Thread(target=push_then_pause)
+    feeder.start()
+
+    with client.stream("GET", "/api/camera/stream") as stream_resp:
+        assert stream_resp.status_code == 200
+        assert "multipart/x-mixed-replace" in stream_resp.headers["content-type"]
+        raw_bytes = b"".join(stream_resp.iter_bytes())
+
+    feeder.join(timeout=2.0)
+    assert b"--frame\r\n" in raw_bytes
+    assert b"Content-Type: image/jpeg" in raw_bytes
+    assert b"FAKEJPEG" in raw_bytes
+    assert hub.mjpeg_subscribers == 0
+
+
+def test_static_web_panel_served_cleanly_without_cdn_or_eager_mjpeg(tmp_path: Path) -> None:
+    app, *_ = _build_test_stack(tmp_path)
+    client = TestClient(app)
+
+    html_resp = client.get("/")
+    css_resp = client.get("/static/styles.css")
+    js_resp = client.get("/static/app.js")
+
+    assert html_resp.status_code == 200
+    assert css_resp.status_code == 200
+    assert js_resp.status_code == 200
+
+    html = html_resp.text
+    # Offline guarantee: zero external CDN links
+    assert "http://" not in html
+    assert "https://" not in html
+    # Camera preview must NOT eagerly load /api/camera/stream in HTML
+    assert 'src="/api/camera/stream"' not in html
+    assert 'id="handCanvas"' in html
+    assert 'id="previewToggle"' in html
+    assert 'id="scrubBadge"' in html
+    assert 'id="seekScrubSpanSeconds"' in html
+    assert 'id="seekHorizontalSpan"' in html
+
+
+# ---------------------------------------------------------------------------
+# Continuous Scrub Extension Bridge & Continuous Scrub Config Patch Tests
+# ---------------------------------------------------------------------------
+
+
+def test_websocket_extension_bridge_attach_scrub_detach_and_error_cleanup() -> None:
+    sent: list[dict[str, Any]] = []
+    fail_next = False
+
+    class FakeWS:
+        async def send_json(self, data: dict[str, Any]) -> None:
+            if fail_next:
+                raise RuntimeError("socket closed")
+            sent.append(data)
+
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+
+    try:
+        bridge = WebSocketExtensionBridge()
+        assert bridge.is_available is False
+        assert bridge.scrub("start", 0.0) is False
+
+        ws = FakeWS()
+        bridge.attach(
+            ws,
+            loop,
+            extension_id="ext-123",
+            capabilities=["SEEK_SCRUB", "SEEK_FORWARD"],
+        )
+        assert bridge.is_available is True
+        assert bridge.supports(MediaCommand.SEEK_FORWARD) is True
+        assert bridge.supports(MediaCommand.SEEK_BACKWARD) is False
+
+        assert bridge.scrub("start", 0.0, normalized_delta=0.0, target_app="chrome.exe") is True
+        assert (
+            bridge.scrub("move", 12.3456, normalized_delta=0.20576, target_app="chrome.exe")
+            is True
+        )
+        assert bridge.scrub("end", 15.0, normalized_delta=0.25, target_app="chrome.exe") is True
+        assert bridge.send_command(MediaCommand.SEEK_FORWARD, target_app="chrome.exe") is True
+
+        # Wait briefly for fire-and-forget tasks on loop thread
+        done = asyncio.run_coroutine_threadsafe(asyncio.sleep(0.05), loop)
+        done.result(timeout=1.0)
+
+        assert len(sent) == 4
+        assert sent[0]["type"] == "media/scrub"
+        assert sent[0]["payload"]["phase"] == "start"
+        assert sent[1]["payload"]["delta_seconds"] == 12.346
+        assert sent[1]["payload"]["normalized_delta"] == 0.2058
+        assert sent[2]["payload"]["phase"] == "end"
+        assert sent[3]["type"] == "media/command"
+        assert sent[3]["payload"]["command"] == "SEEK_FORWARD"
+
+        # Send failure on start detaches bridge cleanly
+        fail_next = True
+        assert bridge.scrub("start", 0.0) is False
+        assert bridge.is_available is False
+
+        # Re-attach and explicitly detach
+        fail_next = False
+        bridge.attach(ws, loop, extension_id="ext-123", capabilities=["SEEK_SCRUB"])
+        assert bridge.is_available is True
+        bridge.detach(object())  # unrelated ws does not detach active one
+        assert bridge.is_available is True
+        bridge.detach(ws)
+        assert bridge.is_available is False
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(timeout=2.0)
+        loop.close()
+
+
+def test_ws_extension_register_wires_bridge_forwards_scrub_and_detaches_on_close(
+    tmp_path: Path,
+) -> None:
+    ext_origin = "chrome-extension://gmpscrubbridgetest"
+    app, _, _, _, _, dispatcher = _build_test_stack(
+        tmp_path,
+        allowed_extension_origins=(ext_origin,),
+    )
+    client = TestClient(app)
+    bridge: WebSocketExtensionBridge = app.state.ctx.extension_bridge
+
+    assert bridge.is_available is False
+
+    with client.websocket_connect("/ws/v1", headers={"Origin": ext_origin}) as ws:
+        ws.send_json(
+            {
+                "v": "1.0",
+                "type": "extension/register",
+                "ts": 3000,
+                "source": "browser_extension",
+                "payload": {
+                    "role": "browser_extension",
+                    "extension_id": "gmpscrubbridgetest",
+                    "version": "0.1.0",
+                    "capabilities": ["SEEK_SCRUB", "SEEK_FORWARD", "SEEK_BACKWARD"],
+                    "hosts": ["youtube.com"],
+                },
+            }
+        )
+        ack = ws.receive_json()
+        snapshot = ws.receive_json()
+        assert ack["type"] == "server/ack"
+        assert snapshot["type"] == "state/snapshot"
+        assert bridge.is_available is True
+        assert dispatcher.scrub_controllers == [bridge]
+
+        assert bridge.scrub("start", 0.0, normalized_delta=0.0, target_app="chrome.exe") is True
+        scrub_start = ws.receive_json()
+        assert scrub_start["type"] == "media/scrub"
+        assert scrub_start["payload"] == {
+            "phase": "start",
+            "delta_seconds": 0.0,
+            "normalized_delta": 0.0,
+            "target_app": "chrome.exe",
+        }
+
+        assert bridge.scrub("move", 8.5, normalized_delta=0.1417, target_app="chrome.exe") is True
+        scrub_move = ws.receive_json()
+        assert scrub_move["type"] == "media/scrub"
+        assert scrub_move["payload"]["phase"] == "move"
+        assert scrub_move["payload"]["delta_seconds"] == 8.5
+
+    assert bridge.is_available is False
+
+
+def test_config_update_continuous_scrub_thresholds_and_extension_origins(tmp_path: Path) -> None:
+    app, repo, *_ = _build_test_stack(tmp_path)
+    client = TestClient(app)
+
+    resp = client.put(
+        "/api/config",
+        json={
+            "thresholds": {
+                "seek_horizontal_span": 0.45,
+                "seek_scrub_span_seconds": 90.0,
+                "seek_scrub_interval_ms": 66,
+                "seek_min_delta_seconds": 0.4,
+            },
+            "allowed_extension_origins": [
+                "chrome-extension://abcdefghijklmnop",
+                "extension://local-dev-ext",
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    persisted = repo.load()
+    assert persisted.thresholds.seek_horizontal_span == 0.45
+    assert persisted.thresholds.seek_scrub_span_seconds == 90.0
+    assert persisted.thresholds.seek_scrub_interval_ms == 66
+    assert type(persisted.thresholds.seek_scrub_interval_ms) is int
+    assert persisted.thresholds.seek_min_delta_seconds == 0.4
+    assert persisted.allowed_extension_origins == (
+        "chrome-extension://abcdefghijklmnop",
+        "extension://local-dev-ext",
+    )
+
+    for bad_th in (
+        {"seek_horizontal_span": 0.05},
+        {"seek_horizontal_span": 0.90},
+        {"seek_scrub_span_seconds": 2.0},
+        {"seek_scrub_span_seconds": 700.0},
+        {"seek_scrub_interval_ms": 16},
+        {"seek_scrub_interval_ms": 600},
+        {"seek_min_delta_seconds": 0.01},
+        {"seek_min_delta_seconds": 6.0},
+    ):
+        with pytest.raises(ValidationError):
+            ConfigUpdatePayload.model_validate({"thresholds": bad_th})
+        assert client.put("/api/config", json={"thresholds": bad_th}).status_code == 422
+
+    for bad_origin in (
+        "https://evil.example",
+        "chrome-extension://has space",
+        " chrome-extension://leading-space",
+        "chrome-extension://*",
+        "chrome-extension://",
+        "chrome-extension://abc/path",
+    ):
+        assert (
+            client.put("/api/config", json={"allowed_extension_origins": [bad_origin]}).status_code
+            == 422
+        )
