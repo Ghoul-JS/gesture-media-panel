@@ -21,6 +21,7 @@ from gesture_media_panel.domain.models import (
     MediaCommand,
     VolumeConfig,
 )
+from gesture_media_panel.domain.voice_models import VoiceConfig
 from gesture_media_panel.ports.config import ConfigRepository
 
 
@@ -249,3 +250,91 @@ def test_legacy_config_without_seek_fields_loads_defaults_and_seek_round_trip_pr
     assert reloaded.thresholds.seek_scrub_interval_ms == 66
     assert type(reloaded.thresholds.seek_scrub_interval_ms) is int
     assert reloaded.thresholds.seek_min_delta_seconds == 0.35
+
+
+def test_legacy_config_without_voice_loads_defaults_and_voice_round_trip_preserves_types(
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "config.json"
+    legacy_payload = {
+        "schema_version": 1,
+        "host": "127.0.0.1",
+        "port": 8765,
+        "camera": {"mirror_x": False},
+    }
+    cfg_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+    repo = JsonConfigRepository(config_path=cfg_path)
+    loaded = repo.load()
+    assert loaded.camera.mirror_x is False
+    assert loaded.voice == VoiceConfig()
+
+    custom_voice = VoiceConfig(
+        enabled=True,
+        wake_word_enabled=True,
+        wake_word="oye_panel",
+        ptt_hotkey="ctrl+shift+space",
+        language="en",
+        whisper_model="small",
+        ducking_enabled=False,
+        ducking_level=0.35,
+        silence_timeout_ms=1250,
+        max_capture_ms=12000,
+        confirmation_timeout_ms=9500,
+        llm_provider="ollama",
+        llm_model="qwen2.5:7b",
+        llm_base_url="http://127.0.0.1:11434/v1",
+        tts_enabled=True,
+        stt_provider="groq",
+        groq_api_key="gsk_custom_test_key",
+        groq_stt_model="whisper-large-v3",
+        input_device="USB Microphone (2- Audio)",
+    )
+    custom = AppConfig(voice=custom_voice)
+    repo.save(custom)
+
+    reloaded = JsonConfigRepository(config_path=cfg_path).load()
+    assert reloaded == custom
+    assert reloaded.voice == custom_voice
+    assert type(reloaded.voice.enabled) is bool
+    assert type(reloaded.voice.wake_word_enabled) is bool
+    assert type(reloaded.voice.ducking_enabled) is bool
+    assert type(reloaded.voice.tts_enabled) is bool
+    assert type(reloaded.voice.ducking_level) is float
+    assert type(reloaded.voice.silence_timeout_ms) is int
+    assert type(reloaded.voice.max_capture_ms) is int
+    assert type(reloaded.voice.confirmation_timeout_ms) is int
+    assert reloaded.voice.whisper_model == "small"
+    assert reloaded.voice.llm_provider == "ollama"
+    assert reloaded.voice.stt_provider == "groq"
+    assert reloaded.voice.groq_api_key == "gsk_custom_test_key"
+    assert reloaded.voice.groq_stt_model == "whisper-large-v3"
+    assert reloaded.voice.input_device == "USB Microphone (2- Audio)"
+
+
+def test_legacy_voice_section_without_stt_or_device_fields_loads_defaults(
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "config.json"
+    legacy_payload = {
+        "schema_version": 1,
+        "host": "127.0.0.1",
+        "port": 8765,
+        "voice": {
+            "enabled": True,
+            "language": "en",
+            "whisper_model": "tiny",
+            "llm_provider": "groq",
+        },
+    }
+    cfg_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+    loaded = JsonConfigRepository(config_path=cfg_path).load()
+    defaults = VoiceConfig()
+    assert loaded.voice.enabled is True
+    assert loaded.voice.language == "en"
+    assert loaded.voice.whisper_model == "tiny"
+    assert loaded.voice.stt_provider == defaults.stt_provider == "auto"
+    assert loaded.voice.groq_api_key == defaults.groq_api_key == ""
+    assert loaded.voice.groq_stt_model == defaults.groq_stt_model == "whisper-large-v3-turbo"
+    assert loaded.voice.input_device == defaults.input_device == "default"

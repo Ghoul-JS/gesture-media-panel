@@ -18,6 +18,7 @@ from gesture_media_panel.domain.models import (
     MediaCommand,
     VolumeConfig,
 )
+from gesture_media_panel.domain.voice_models import VoiceConfig
 
 PROTOCOL_VERSION: str = "1.0"
 
@@ -149,6 +150,30 @@ class GestureThresholdsPatch(BaseModel):
     seek_min_delta_seconds: float | None = Field(default=None, ge=0.05, le=5.0)
 
 
+class VoiceConfigPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = None
+    wake_word_enabled: bool | None = None
+    wake_word: str | None = Field(default=None, min_length=1)
+    ptt_hotkey: str | None = Field(default=None, min_length=1)
+    language: str | None = Field(default=None, min_length=1)
+    whisper_model: Literal["tiny", "base", "small", "medium"] | None = None
+    ducking_enabled: bool | None = None
+    ducking_level: float | None = Field(default=None, ge=0.0, le=0.80)
+    silence_timeout_ms: int | None = Field(default=None, ge=300, le=3000)
+    max_capture_ms: int | None = Field(default=None, ge=2000, le=20000)
+    confirmation_timeout_ms: int | None = Field(default=None, ge=3000, le=20000)
+    llm_provider: Literal["groq", "gemini", "openrouter", "ollama", "none"] | None = None
+    llm_model: str | None = None
+    llm_base_url: str | None = None
+    tts_enabled: bool | None = None
+    stt_provider: Literal["auto", "groq", "local"] | None = None
+    groq_api_key: str | None = None
+    groq_stt_model: str | None = Field(default=None, min_length=1)
+    input_device: str | None = Field(default=None, min_length=1)
+
+
 class ConfigUpdatePayload(BaseModel):
     """Partial or full configuration update payload (WS config/update & REST PUT /api/config)."""
 
@@ -162,6 +187,7 @@ class ConfigUpdatePayload(BaseModel):
     thresholds: GestureThresholdsPatch | None = None
     gesture_map: dict[str, str] | None = None
     allowed_extension_origins: list[str] | None = None
+    voice: VoiceConfigPatch | None = None
 
 
 def apply_config_patch(current: AppConfig, patch: ConfigUpdatePayload) -> AppConfig:
@@ -208,6 +234,13 @@ def apply_config_patch(current: AppConfig, patch: ConfigUpdatePayload) -> AppCon
         else current.allowed_extension_origins
     )
 
+    voice = current.voice
+    if patch.voice is not None:
+        voice_updates = patch.voice.model_dump(exclude_none=True)
+        if patch.voice.groq_api_key is None:
+            voice_updates.pop("groq_api_key", None)
+        voice = VoiceConfig(**{**_dc_dict(current.voice), **voice_updates})
+
     return replace(
         current,
         host=patch.host if patch.host is not None else current.host,
@@ -217,6 +250,7 @@ def apply_config_patch(current: AppConfig, patch: ConfigUpdatePayload) -> AppCon
         thresholds=thresholds,
         gesture_map=gesture_map,
         allowed_extension_origins=allowed_origins,
+        voice=voice,
     )
 
 
@@ -379,6 +413,7 @@ class StateSnapshotPayload(BaseModel):
     extension_capabilities: list[str] = Field(default_factory=list)
     audio: dict[str, Any]
     config: dict[str, Any]
+    voice: dict[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------

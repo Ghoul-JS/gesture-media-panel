@@ -378,3 +378,60 @@ def test_shutdown_lifecycle_starts_and_stops_smtc_scrub_worker() -> None:
 
     assert "smtc_scrub.start" not in rec.events
     assert "smtc_scrub.stop" in rec.events
+
+
+def test_shutdown_lifecycle_starts_and_stops_voice_orchestrator() -> None:
+    rec = _OrderRecorder()
+    shutdown_event = threading.Event()
+
+    class MockWorker:
+        def __init__(self, prefix: str) -> None:
+            self._prefix = prefix
+
+        def start(self) -> int | None:
+            rec.record(f"{self._prefix}.start")
+            return 8765 if self._prefix == "uvicorn" else None
+
+        def stop(self, *, timeout_s: float = 1.0) -> None:
+            rec.record(f"{self._prefix}.stop")
+
+    class MockVoice:
+        def start(self) -> None:
+            rec.record("voice.start")
+
+        def stop(self) -> None:
+            rec.record("voice.stop")
+
+    class MockDispatcher:
+        def close(self) -> None:
+            rec.record("dispatcher.close")
+
+    uvicorn = MockWorker("uvicorn")
+    uvicorn.host = "127.0.0.1"  # type: ignore[attr-defined]
+    uvicorn.url = "http://127.0.0.1:8765/"  # type: ignore[attr-defined]
+
+    runtime = ApplicationRuntime(
+        config_repository=object(),
+        telemetry_hub=TelemetryHub(),
+        audio_worker=MockWorker("audio"),
+        command_dispatcher=MockDispatcher(),
+        vision_orchestrator=MockWorker("vision"),
+        uvicorn_runner=uvicorn,
+        voice_orchestrator=MockVoice(),
+        shutdown_event=shutdown_event,
+    )
+
+    runtime.start()
+    runtime.shutdown()
+
+    assert rec.events == [
+        "audio.start",
+        "uvicorn.start",
+        "vision.start",
+        "voice.start",
+        "vision.stop",
+        "voice.stop",
+        "uvicorn.stop",
+        "audio.stop",
+        "dispatcher.close",
+    ]

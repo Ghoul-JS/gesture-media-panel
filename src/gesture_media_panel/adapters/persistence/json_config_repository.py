@@ -21,6 +21,7 @@ from gesture_media_panel.domain.models import (
     VolumeConfig,
     default_gesture_map,
 )
+from gesture_media_panel.domain.voice_models import VoiceConfig
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +187,76 @@ def _parse_gesture_map(data: Mapping[str, Any]) -> dict[GestureType, MediaComman
     return parsed
 
 
+def _parse_voice_config(raw: Any) -> VoiceConfig:
+    if raw is None:
+        return VoiceConfig()
+    data = _require_mapping(raw, "voice")
+    defaults = VoiceConfig()
+    return VoiceConfig(
+        enabled=_require_bool(data.get("enabled", defaults.enabled), "voice.enabled"),
+        wake_word_enabled=_require_bool(
+            data.get("wake_word_enabled", defaults.wake_word_enabled),
+            "voice.wake_word_enabled",
+        ),
+        wake_word=_require_str(data.get("wake_word", defaults.wake_word), "voice.wake_word"),
+        ptt_hotkey=_require_str(data.get("ptt_hotkey", defaults.ptt_hotkey), "voice.ptt_hotkey"),
+        language=_require_str(data.get("language", defaults.language), "voice.language"),
+        whisper_model=_require_str(
+            data.get("whisper_model", defaults.whisper_model),
+            "voice.whisper_model",
+        ),
+        ducking_enabled=_require_bool(
+            data.get("ducking_enabled", defaults.ducking_enabled),
+            "voice.ducking_enabled",
+        ),
+        ducking_level=_require_float(
+            data.get("ducking_level", defaults.ducking_level),
+            "voice.ducking_level",
+        ),
+        silence_timeout_ms=_require_int(
+            data.get("silence_timeout_ms", defaults.silence_timeout_ms),
+            "voice.silence_timeout_ms",
+        ),
+        max_capture_ms=_require_int(
+            data.get("max_capture_ms", defaults.max_capture_ms),
+            "voice.max_capture_ms",
+        ),
+        confirmation_timeout_ms=_require_int(
+            data.get("confirmation_timeout_ms", defaults.confirmation_timeout_ms),
+            "voice.confirmation_timeout_ms",
+        ),
+        llm_provider=_require_str(
+            data.get("llm_provider", defaults.llm_provider),
+            "voice.llm_provider",
+        ),
+        llm_model=_require_str(data.get("llm_model", defaults.llm_model), "voice.llm_model"),
+        llm_base_url=_require_str(
+            data.get("llm_base_url", defaults.llm_base_url),
+            "voice.llm_base_url",
+        ),
+        tts_enabled=_require_bool(
+            data.get("tts_enabled", defaults.tts_enabled),
+            "voice.tts_enabled",
+        ),
+        stt_provider=_require_str(
+            data.get("stt_provider", defaults.stt_provider),
+            "voice.stt_provider",
+        ),
+        groq_api_key=_require_str(
+            data.get("groq_api_key", defaults.groq_api_key),
+            "voice.groq_api_key",
+        ),
+        groq_stt_model=_require_str(
+            data.get("groq_stt_model", defaults.groq_stt_model),
+            "voice.groq_stt_model",
+        ),
+        input_device=_require_str(
+            data.get("input_device", defaults.input_device),
+            "voice.input_device",
+        ),
+    )
+
+
 def app_config_to_dict(config: AppConfig) -> dict[str, Any]:
     """Serialize a domain AppConfig into a plain JSON-compatible dictionary."""
     return {
@@ -219,6 +290,27 @@ def app_config_to_dict(config: AppConfig) -> dict[str, Any]:
             gesture.value: command.value for gesture, command in config.gesture_map.items()
         },
         "allowed_extension_origins": list(config.allowed_extension_origins),
+        "voice": {
+            "enabled": config.voice.enabled,
+            "wake_word_enabled": config.voice.wake_word_enabled,
+            "wake_word": config.voice.wake_word,
+            "ptt_hotkey": config.voice.ptt_hotkey,
+            "language": config.voice.language,
+            "whisper_model": config.voice.whisper_model,
+            "ducking_enabled": config.voice.ducking_enabled,
+            "ducking_level": config.voice.ducking_level,
+            "silence_timeout_ms": config.voice.silence_timeout_ms,
+            "max_capture_ms": config.voice.max_capture_ms,
+            "confirmation_timeout_ms": config.voice.confirmation_timeout_ms,
+            "llm_provider": config.voice.llm_provider,
+            "llm_model": config.voice.llm_model,
+            "llm_base_url": config.voice.llm_base_url,
+            "tts_enabled": config.voice.tts_enabled,
+            "stt_provider": config.voice.stt_provider,
+            "groq_api_key": config.voice.groq_api_key,
+            "groq_stt_model": config.voice.groq_stt_model,
+            "input_device": config.voice.input_device,
+        },
     }
 
 
@@ -267,6 +359,8 @@ def app_config_from_dict(data: Mapping[str, Any]) -> AppConfig:
     ):
         raise ValueError("allowed_extension_origins must be a list of strings")
 
+    voice = _parse_voice_config(root["voice"]) if "voice" in root else defaults.voice
+
     return AppConfig(
         schema_version=schema_version,
         host=host,
@@ -276,6 +370,7 @@ def app_config_from_dict(data: Mapping[str, Any]) -> AppConfig:
         thresholds=thresholds,
         gesture_map=gesture_map,
         allowed_extension_origins=tuple(raw_origins),
+        voice=voice,
     )
 
 

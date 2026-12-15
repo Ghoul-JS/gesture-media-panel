@@ -26,6 +26,7 @@
     { value: "NOOP", label: "NOOP (Desactivado)" },
     { value: "SEEK_FORWARD", label: "SEEK_FORWARD (SMTC / Flechas)" },
     { value: "SEEK_BACKWARD", label: "SEEK_BACKWARD (SMTC / Flechas)" },
+    { value: "VOICE_LISTEN", label: "Activar Voz (Micrófono)" },
   ];
 
   const FSM_COLORS = {
@@ -37,12 +38,199 @@
     DISABLED: "#64748b",
   };
 
+  const PARAM_TOOLTIPS = {
+    // Tab 1: General
+    target_app: {
+      title: "Target de Audio (WASAPI)",
+      key: "target_app",
+      body: "Aplicación específica que controlan tus gestos y comandos de voz (ej. opera.exe, spotify.exe) o Master para el volumen general de Windows.",
+      tip: "Tip: tocá el botón de refresco si acabás de abrir un reproductor nuevo para verlo en la lista.",
+    },
+    fallback_to_master: {
+      title: "Fallback automático a Master",
+      key: "fallback_to_master",
+      body: "Si la app elegida no tiene una sesión de audio activa, permite desviar el control al volumen general del sistema.",
+      tip: "Tip: destildalo si querés aislamiento estricto (ej. que Opera jamás toque el volumen de Spotify).",
+    },
+    mirror_x: {
+      title: "Espejar eje X",
+      key: "mirror_x",
+      body: "Invierte horizontalmente la imagen de la cámara y las coordenadas X para que mover tu mano a la derecha coincida con la derecha de la pantalla.",
+      tip: "Tip: mantenelo activado para cámaras frontales; desactivalo solo si tu cámara ya entrega imagen espejada.",
+    },
+
+    // Tab 2: Gestos
+    gesture_VICTORY: {
+      title: "Gesto Victoria (✌️)",
+      key: "VICTORY",
+      body: "Índice y medio extendidos en V con el resto de los dedos cerrados. Mantenelo un instante en estado ARMED para disparar la acción asignada.",
+      tip: "Tip: ideal para PLAY_PAUSE o para activar el micrófono con Activar Voz.",
+    },
+    gesture_CLOSED_FIST: {
+      title: "Gesto Puño Cerrado (✊)",
+      key: "CLOSED_FIST",
+      body: "Todos los dedos cerrados en puño firme desde ARMED. Dispara una acción discreta sin interferir con el pellizco.",
+      tip: "Tip: excelente para TOGGLE_MUTE instantáneo o para lanzar Activar Voz sin tocar el teclado.",
+    },
+    gesture_SWIPE_RIGHT: {
+      title: "Swipe a la Derecha (👉)",
+      key: "SWIPE_RIGHT",
+      body: "Desplazamiento horizontal rápido de la mano hacia la derecha superando swipe_min_dx mientras el panel está armado.",
+      tip: "Tip: por defecto avanza a NEXT_TRACK; podés reasignarlo a SEEK_FORWARD o Activar Voz.",
+    },
+    gesture_SWIPE_LEFT: {
+      title: "Swipe a la Izquierda (👈)",
+      key: "SWIPE_LEFT",
+      body: "Desplazamiento horizontal rápido de la mano hacia la izquierda superando swipe_min_dx mientras el panel está armado.",
+      tip: "Tip: por defecto vuelve a PREV_TRACK; si se dispara por error, subí un poco swipe_min_dx.",
+    },
+    gesture_OPEN_PALM_TAP: {
+      title: "Toque de Palma Abierta (🖐️)",
+      key: "OPEN_PALM_TAP",
+      body: "Gesto rápido de palma abierta cuando el sistema ya está en ARMED, pensado como disparador extra de una acción puntual.",
+      tip: "Tip: asignale Activar Voz si querés hablar con un simple gesto de mano sin soltar tu postura.",
+    },
+
+    // Tab 3: Sensibilidad
+    wake_hold_ms: {
+      title: "Hold Clutch",
+      key: "wake_hold_ms",
+      body: "Milisegundos que debés mantener la palma abierta para pasar de IDLE a ARMED. Protege contra activaciones accidentales al gesticular.",
+      tip: "Tip: 300–400 ms es ágil y seguro; subilo si se arma solo mientras hablás o movés las manos.",
+    },
+    pinch_enter: {
+      title: "Pinch Entrada",
+      key: "pinch_enter",
+      body: "Distancia normalizada entre pulgar e índice necesaria para entrar en modo pellizco (volumen o scrub).",
+      tip: "Tip: subilo un poco si le cuesta detectar tu pellizco; bajalo si se activa demasiado fácil.",
+    },
+    pinch_exit: {
+      title: "Pinch Salida",
+      key: "pinch_exit",
+      body: "Separación mínima entre pulgar e índice para soltar el pellizco. Crea histéresis respecto a pinch_enter para evitar cortes por micro-temblor.",
+      tip: "Tip: siempre debe ser mayor que pinch_enter (dejá al menos +0.12 de margen entre ambos).",
+    },
+    swipe_min_dx: {
+      title: "Distancia Swipe",
+      key: "swipe_min_dx",
+      body: "Recorrido horizontal mínimo de la mano (en ancho normalizado de cámara) requerido para confirmar un swipe de cambio de pista.",
+      tip: "Tip: bajalo si te exige un movimiento muy amplio; subilo si los movimientos cortos disparan swipes.",
+    },
+    deadzone_y: {
+      title: "Zona Muerta Vertical",
+      key: "deadzone_y",
+      body: "Pequeño margen vertical ignorado al iniciar un pellizco para que el pulso natural de la mano no altere el volumen por error.",
+      tip: "Tip: 0.015 estabiliza bien el volumen; en 0.000 responde al mínimo movimiento.",
+    },
+    vertical_span: {
+      title: "Recorrido Volumen",
+      key: "vertical_span",
+      body: "Desplazamiento vertical de la mano necesario para barrer de 0% a 100% de volumen durante un pellizco.",
+      tip: "Tip: menor valor = más sensible y rápido; mayor valor = control más fino y preciso.",
+    },
+    seek_scrub_span_seconds: {
+      title: "Rango Scrub",
+      key: "seek_scrub_span_seconds",
+      body: "Cantidad de segundos que adelantás o atrasás al completar un arrastre horizontal completo con pellizco.",
+      tip: "Tip: 25–35 s es ideal para canciones; 60–120 s funciona genial para videos largos o podcasts.",
+    },
+    seek_horizontal_span: {
+      title: "Ancho Scrub",
+      key: "seek_horizontal_span",
+      body: "Ancho físico de movimiento horizontal necesario para cubrir todo el Rango Scrub configurado.",
+      tip: "Tip: valor más bajo = scrub más sensible con menos brazo; valor más alto = barrido más suave.",
+    },
+
+    // Tab 4: Extensión
+    allowed_extension_origins: {
+      title: "Orígenes Autorizados",
+      key: "allowed_extension_origins",
+      body: "Lista separada por comas de IDs o URLs de extensiones Chrome/Opera/Edge con permiso para conectarse al WebSocket local (127.0.0.1:8765).",
+      tip: "Tip: pegá el origen chrome-extension://tu-id para habilitar scrubbing continuo directo en el <video> de YouTube.",
+    },
+
+    // Tab 5: Voz
+    voice_enabled: {
+      title: "Asistente de Voz",
+      key: "voice_enabled",
+      body: "Enciende el motor de voz local, registra el atajo global Push-to-Talk y habilita los botones de escucha del panel.",
+      tip: "Tip: guardá los cambios después de activarlo para que el atajo global empiece a escuchar.",
+    },
+    ducking_enabled: {
+      title: "Auto-ducking al escuchar",
+      key: "ducking_enabled",
+      body: "Reduce automáticamente el volumen de tu música mientras hablás y lo restaura al terminar, evitando eco y falsas transcripciones.",
+      tip: "Tip: dejalo activado siempre que escuches por parlantes o con volumen alto.",
+    },
+    wake_word_enabled: {
+      title: "Wake Word Manos Libres",
+      key: "wake_word_enabled",
+      body: "Mantiene escucha continua en segundo plano buscando la frase clave para activar el micrófono sin presionar teclas ni usar la cámara.",
+      tip: "Tip: ideal cuando estás lejos del teclado; apagalo si preferís activar solo con Push-to-Talk o gesto.",
+    },
+    wake_word: {
+      title: "Frase Clave (Wake Word)",
+      key: "wake_word",
+      body: "Palabra clave local que despierta al asistente en modo manos libres (Hey Jarvis, Alexa o Hey Mycroft).",
+      tip: "Tip: elegí la que te resulte más natural pronunciar para minimizar falsos disparos.",
+    },
+    ducking_level: {
+      title: "Nivel de Ducking",
+      key: "ducking_level",
+      body: "Porcentaje al que baja temporalmente el volumen de tu música mientras el micrófono captura tu comando.",
+      tip: "Tip: en 0% silencia por completo los 2–3 s que hablás (ideal con parlantes cerca del mic); en 15–20% deja música suave de fondo.",
+    },
+    input_device: {
+      title: "Micrófono de Entrada",
+      key: "input_device",
+      body: "Dispositivo de captura usado para grabar tu voz tanto en Push-to-Talk como en Wake Word.",
+      tip: "Tip: preferí las entradas Windows WASAPI para mayor claridad, menor latencia y menos ruido.",
+    },
+    stt_provider: {
+      title: "Motor STT (Voz a Texto)",
+      key: "stt_provider",
+      body: "Define qué motor transcribe tu audio a texto: Automático, Groq Cloud o Whisper local 100% offline.",
+      tip: "Tip: Automático usa Groq (whisper-large-v3-turbo, ~300 ms gratis) si tenés API key y cae al Whisper local si estás sin internet.",
+    },
+    llm_provider: {
+      title: "Planificador LLM",
+      key: "llm_provider",
+      body: "Cerebro IA que interpreta frases libres, sinónimos y pedidos compuestos (varias acciones en una misma frase).",
+      tip: "Tip: con Groq usa tu misma API key gratuita; en Desactivado solo corre el router instantáneo local.",
+    },
+    groq_api_key: {
+      title: "Groq API Key",
+      key: "groq_api_key",
+      body: "Clave gratuita de console.groq.com usada para transcripción ultra precisa y planificación inteligente. Se guarda solo en tu PC y nunca vuelve a mostrarse al recargar.",
+      tip: "Tip: si ya dice 'Key guardada', dejá el campo vacío para conservarla o usá Limpiar para borrarla.",
+    },
+    ptt_hotkey: {
+      title: "Atajo Push-to-Talk",
+      key: "ptt_hotkey",
+      body: "Combinación global de teclado para activar el micrófono desde cualquier ventana o juego (ej. ctrl+alt+space).",
+      tip: "Tip: usá modificadores como ctrl+alt+tecla para no chocar con atajos de tu editor o navegador.",
+    },
+    whisper_model: {
+      title: "Modelo Whisper Local",
+      key: "whisper_model",
+      body: "Tamaño del modelo Whisper que corre offline en tu equipo cuando usás STT local o sin conexión.",
+      tip: "Tip: tiny es el más rápido, base equilibra velocidad/precisión y small mejora bastante la precisión en español.",
+    },
+    language: {
+      title: "Idioma de Reconocimiento",
+      key: "language",
+      body: "Idioma principal sugerido al motor de transcripción para mejorar acentos, vocabulario y velocidad.",
+      tip: "Tip: elegí Español (es) para comandos cotidianos o English (en) si dictás mayormente en inglés.",
+    },
+  };
+
   // DOM References
   const els = {
     brandDot: document.getElementById("brandDot"),
     healthBadge: document.getElementById("healthBadge"),
     wsBadge: document.getElementById("wsBadge"),
     previewToggle: document.getElementById("previewToggle"),
+    topbarVoiceBtn: document.getElementById("topbarVoiceBtn"),
     tutorialOpenBtn: document.getElementById("tutorialOpenBtn"),
     cameraToggleBtn: document.getElementById("cameraToggleBtn"),
     alertBanner: document.getElementById("alertBanner"),
@@ -89,6 +277,31 @@
     fallbackToMaster: document.getElementById("fallbackToMaster"),
     mirrorX: document.getElementById("mirrorX"),
     extensionOrigins: document.getElementById("extensionOrigins"),
+    voiceStateBadge: document.getElementById("voiceStateBadge"),
+    voiceHotkeyBadge: document.getElementById("voiceHotkeyBadge"),
+    voiceListenBtn: document.getElementById("voiceListenBtn"),
+    voiceConfirmBar: document.getElementById("voiceConfirmBar"),
+    voiceConfirmSummary: document.getElementById("voiceConfirmSummary"),
+    voiceConfirmYesBtn: document.getElementById("voiceConfirmYesBtn"),
+    voiceConfirmNoBtn: document.getElementById("voiceConfirmNoBtn"),
+    voiceTranscriptOut: document.getElementById("voiceTranscriptOut"),
+    voiceActionOut: document.getElementById("voiceActionOut"),
+    voiceTestInput: document.getElementById("voiceTestInput"),
+    voiceTestSendBtn: document.getElementById("voiceTestSendBtn"),
+    voiceEnabled: document.getElementById("voiceEnabled"),
+    voiceDuckingEnabled: document.getElementById("voiceDuckingEnabled"),
+    voiceWakeWordEnabled: document.getElementById("voiceWakeWordEnabled"),
+    voiceWakeWord: document.getElementById("voiceWakeWord"),
+    voiceLlmProvider: document.getElementById("voiceLlmProvider"),
+    voicePttHotkey: document.getElementById("voicePttHotkey"),
+    voiceWhisperModel: document.getElementById("voiceWhisperModel"),
+    voiceLanguage: document.getElementById("voiceLanguage"),
+    voiceSttProvider: document.getElementById("voiceSttProvider"),
+    voiceGroqApiKey: document.getElementById("voiceGroqApiKey"),
+    voiceGroqKeyStatus: document.getElementById("voiceGroqKeyStatus"),
+    voiceClearGroqKeyBtn: document.getElementById("voiceClearGroqKeyBtn"),
+    voiceInputDevice: document.getElementById("voiceInputDevice"),
+    refreshMicsBtn: document.getElementById("refreshMicsBtn"),
     configFeedback: document.getElementById("configFeedback"),
     resetConfigBtn: document.getElementById("resetConfigBtn"),
 
@@ -101,6 +314,7 @@
       swipeMinDx: { input: document.getElementById("swipeMinDx"), out: document.getElementById("swipeMinDxOut"), fmt: (v) => Number(v).toFixed(2) },
       seekScrubSpanSeconds: { input: document.getElementById("seekScrubSpanSeconds"), out: document.getElementById("seekScrubSpanSecondsOut"), fmt: (v) => `${Math.round(v)} s` },
       seekHorizontalSpan: { input: document.getElementById("seekHorizontalSpan"), out: document.getElementById("seekHorizontalSpanOut"), fmt: (v) => Number(v).toFixed(2) },
+      voiceDuckingLevel: { input: document.getElementById("voiceDuckingLevel"), out: document.getElementById("voiceDuckingLevelOut"), fmt: (v) => `${Math.round(Number(v) * 100)}%` },
     },
     gestureSelects: Array.from(document.querySelectorAll("select[data-gesture]")),
 
@@ -119,6 +333,12 @@
     tutorialSkipBtn: document.getElementById("tutorialSkipBtn"),
     tutorialPrevBtn: document.getElementById("tutorialPrevBtn"),
     tutorialNextBtn: document.getElementById("tutorialNextBtn"),
+
+    uiTooltip: document.getElementById("uiTooltip"),
+    uiTooltipTitle: document.getElementById("uiTooltipTitle"),
+    uiTooltipKey: document.getElementById("uiTooltipKey"),
+    uiTooltipBody: document.getElementById("uiTooltipBody"),
+    uiTooltipTip: document.getElementById("uiTooltipTip"),
   };
 
   const ctx = els.handCanvas.getContext("2d");
@@ -135,10 +355,27 @@
     configDirty: false,
     events: [],
     lastLandmarks: null,
+    voiceDevices: [],
+    voiceClearGroqKeyPending: false,
+    voice: {
+      enabled: false,
+      state: "OFF",
+      ptt_hotkey: "ctrl+alt+space",
+      stt_provider: "auto",
+      llm_provider: "groq",
+      wake_word_enabled: false,
+      wake_word: "hey_jarvis",
+      groq_api_key_set: false,
+      input_device: "default",
+      last_transcript: null,
+      last_action: null,
+      pending_confirmation: null,
+    },
   };
 
   // Segmented configuration tab switcher
   function setActiveConfigTab(tabName) {
+    hideTooltip();
     for (const btn of els.configTabs) {
       const isSelected = btn.dataset.configTab === tabName;
       btn.classList.toggle("is-active", isSelected);
@@ -347,6 +584,38 @@
     els.audioTargetSelect.value = targetToSelect;
   }
 
+  function populateVoiceDevices(devices, selectedDevice) {
+    if (!els.voiceInputDevice) return;
+    const targetToSelect = selectedDevice || els.voiceInputDevice.value || "default";
+    const seen = new Set();
+    els.voiceInputDevice.innerHTML = "";
+
+    const addOption = (value, label) => {
+      if (seen.has(value)) return;
+      seen.add(value);
+      const opt = document.createElement("option");
+      opt.value = value;
+      opt.textContent = label;
+      els.voiceInputDevice.appendChild(opt);
+    };
+
+    addOption("default", "Predeterminado de Windows");
+    if (Array.isArray(devices)) {
+      for (const dev of devices) {
+        if (!dev || dev.id === undefined || dev.id === null) continue;
+        const devId = String(dev.id);
+        const defaultMark = dev.is_default ? "★ " : "";
+        const apiSuffix = dev.hostapi ? ` (${dev.hostapi})` : "";
+        addOption(devId, `${defaultMark}${dev.name || devId}${apiSuffix}`);
+      }
+    }
+
+    if (targetToSelect && !seen.has(targetToSelect)) {
+      addOption(targetToSelect, `${targetToSelect} (configurado)`);
+    }
+    els.voiceInputDevice.value = targetToSelect;
+  }
+
   function hydrateConfigForm(config, availableSessions) {
     if (!config || state.configDirty) return;
 
@@ -383,6 +652,343 @@
           select.value = config.gesture_map[gestureKey];
         }
       }
+    }
+
+    if (config.voice) {
+      if (els.voiceEnabled) {
+        els.voiceEnabled.checked = Boolean(config.voice.enabled);
+      }
+      if (els.voiceDuckingEnabled) {
+        els.voiceDuckingEnabled.checked = Boolean(config.voice.ducking_enabled);
+      }
+      if (els.voiceWakeWordEnabled) {
+        els.voiceWakeWordEnabled.checked = Boolean(config.voice.wake_word_enabled);
+        state.voice.wake_word_enabled = Boolean(config.voice.wake_word_enabled);
+      }
+      if (els.voiceWakeWord && typeof config.voice.wake_word === "string" && config.voice.wake_word.trim()) {
+        els.voiceWakeWord.value = config.voice.wake_word;
+        state.voice.wake_word = config.voice.wake_word;
+      }
+      if (els.voiceLlmProvider && typeof config.voice.llm_provider === "string" && config.voice.llm_provider.trim()) {
+        const llmVal = config.voice.llm_provider;
+        const hasOpt = Array.from(els.voiceLlmProvider.options).some((opt) => opt.value === llmVal);
+        if (!hasOpt) {
+          const extraOpt = document.createElement("option");
+          extraOpt.value = llmVal;
+          extraOpt.textContent = llmVal;
+          els.voiceLlmProvider.appendChild(extraOpt);
+        }
+        els.voiceLlmProvider.value = llmVal;
+        state.voice.llm_provider = llmVal;
+      }
+      setSliderValue("voiceDuckingLevel", config.voice.ducking_level);
+      if (els.voicePttHotkey && typeof config.voice.ptt_hotkey === "string") {
+        els.voicePttHotkey.value = config.voice.ptt_hotkey;
+        state.voice.ptt_hotkey = config.voice.ptt_hotkey;
+      }
+      if (els.voiceWhisperModel && config.voice.whisper_model) {
+        els.voiceWhisperModel.value = config.voice.whisper_model;
+      }
+      if (els.voiceLanguage && config.voice.language) {
+        els.voiceLanguage.value = config.voice.language;
+      }
+      if (els.voiceSttProvider && config.voice.stt_provider) {
+        els.voiceSttProvider.value = config.voice.stt_provider;
+        state.voice.stt_provider = config.voice.stt_provider;
+      }
+      if (typeof config.voice.input_device === "string" && config.voice.input_device.trim()) {
+        state.voice.input_device = config.voice.input_device;
+        populateVoiceDevices(state.voiceDevices, config.voice.input_device);
+      }
+      if (typeof config.voice.groq_api_key_set === "boolean") {
+        state.voice.groq_api_key_set = config.voice.groq_api_key_set;
+      }
+      state.voiceClearGroqKeyPending = false;
+      renderVoiceUi();
+    }
+  }
+
+  function formatHotkeyLabel(spec) {
+    if (!spec || typeof spec !== "string") return "Ctrl+Alt+Space";
+    return spec
+      .split("+")
+      .map((part) => {
+        const trimmed = part.trim();
+        if (!trimmed) return "";
+        return trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
+      })
+      .filter(Boolean)
+      .join("+");
+  }
+
+  function renderVoiceUi() {
+    const v = state.voice;
+    const voiceState = v.state || "OFF";
+
+    if (els.voiceStateBadge) {
+      els.voiceStateBadge.textContent =
+        voiceState === "LISTENING_WAKE" ? "ESCUCHANDO WAKE" : voiceState;
+      els.voiceStateBadge.className = `voice-state-badge voice-${voiceState} voice-state-${voiceState}`;
+    }
+
+    if (els.voiceHotkeyBadge) {
+      els.voiceHotkeyBadge.textContent = formatHotkeyLabel(v.ptt_hotkey);
+    }
+
+    if (els.topbarVoiceBtn) {
+      els.topbarVoiceBtn.classList.toggle("is-capturing", voiceState === "CAPTURING");
+      els.topbarVoiceBtn.classList.toggle("is-thinking", voiceState === "THINKING");
+      els.topbarVoiceBtn.classList.toggle("is-confirm", voiceState === "AWAITING_CONFIRMATION");
+      els.topbarVoiceBtn.classList.toggle("is-off", voiceState === "OFF");
+      els.topbarVoiceBtn.title = `Asistente de voz (${voiceState}) · ${formatHotkeyLabel(v.ptt_hotkey)}`;
+    }
+
+    if (els.voiceListenBtn) {
+      const busy = voiceState === "CAPTURING" || voiceState === "THINKING";
+      els.voiceListenBtn.classList.toggle("is-capturing", voiceState === "CAPTURING");
+      els.voiceListenBtn.disabled = busy;
+      const labelSpan = els.voiceListenBtn.querySelector("span");
+      if (labelSpan) {
+        if (voiceState === "CAPTURING") {
+          labelSpan.textContent = "Escuchando…";
+        } else if (voiceState === "THINKING") {
+          labelSpan.textContent = "Procesando…";
+        } else {
+          labelSpan.textContent = "Hablar ahora";
+        }
+      }
+    }
+
+    if (els.voiceTranscriptOut) {
+      const tr = v.last_transcript;
+      if (tr && tr.text) {
+        const lang = tr.language ? ` [${tr.language}]` : "";
+        els.voiceTranscriptOut.textContent = `“${tr.text}”${lang}`;
+      } else {
+        els.voiceTranscriptOut.textContent = "—";
+      }
+    }
+
+    if (els.voiceActionOut) {
+      const act = v.last_action;
+      if (act && (act.summary || act.tool_name)) {
+        const statusTag = act.status ? `[${act.status}] ` : "";
+        const summary = act.summary || act.tool_name;
+        const detail = act.detail ? ` · ${act.detail}` : "";
+        els.voiceActionOut.textContent = `${statusTag}${summary}${detail}`;
+      } else {
+        els.voiceActionOut.textContent = "—";
+      }
+    }
+
+    if (els.voiceConfirmBar && els.voiceConfirmSummary) {
+      const pending = v.pending_confirmation;
+      const showConfirm =
+        Boolean(pending && pending.summary) || voiceState === "AWAITING_CONFIRMATION";
+      els.voiceConfirmBar.hidden = !showConfirm;
+      if (showConfirm) {
+        els.voiceConfirmSummary.textContent =
+          (pending && pending.summary) ||
+          (v.last_action && v.last_action.summary) ||
+          "Acción sensible pendiente de confirmación";
+      }
+    }
+
+    if (els.voiceGroqKeyStatus) {
+      els.voiceGroqKeyStatus.classList.remove("is-set", "is-clearing");
+      if (state.voiceClearGroqKeyPending) {
+        els.voiceGroqKeyStatus.textContent = "Se eliminará al guardar";
+        els.voiceGroqKeyStatus.classList.add("is-clearing");
+      } else if (v.groq_api_key_set) {
+        els.voiceGroqKeyStatus.textContent = "Key guardada";
+        els.voiceGroqKeyStatus.classList.add("is-set");
+      } else {
+        els.voiceGroqKeyStatus.textContent = "Sin key — usará Whisper local";
+      }
+    }
+  }
+
+  function applyVoiceStatus(voiceData) {
+    if (!voiceData || typeof voiceData !== "object") return;
+    if (typeof voiceData.enabled === "boolean") {
+      state.voice.enabled = voiceData.enabled;
+    }
+    if (typeof voiceData.state === "string") {
+      state.voice.state = voiceData.state;
+    }
+    if (typeof voiceData.ptt_hotkey === "string" && voiceData.ptt_hotkey.trim()) {
+      state.voice.ptt_hotkey = voiceData.ptt_hotkey;
+    }
+    if (typeof voiceData.stt_provider === "string" && voiceData.stt_provider.trim()) {
+      state.voice.stt_provider = voiceData.stt_provider;
+    }
+    if (typeof voiceData.llm_provider === "string" && voiceData.llm_provider.trim()) {
+      state.voice.llm_provider = voiceData.llm_provider;
+    }
+    if (typeof voiceData.wake_word_enabled === "boolean") {
+      state.voice.wake_word_enabled = voiceData.wake_word_enabled;
+    }
+    if (typeof voiceData.wake_word === "string" && voiceData.wake_word.trim()) {
+      state.voice.wake_word = voiceData.wake_word;
+    }
+    if (typeof voiceData.groq_api_key_set === "boolean") {
+      state.voice.groq_api_key_set = voiceData.groq_api_key_set;
+    }
+    if (typeof voiceData.input_device === "string" && voiceData.input_device.trim()) {
+      state.voice.input_device = voiceData.input_device;
+      if (!state.configDirty) {
+        populateVoiceDevices(state.voiceDevices, voiceData.input_device);
+      }
+    }
+    if ("last_transcript" in voiceData) {
+      state.voice.last_transcript = voiceData.last_transcript || null;
+    }
+    if ("last_action" in voiceData) {
+      state.voice.last_action = voiceData.last_action || null;
+    }
+    if ("pending_confirmation" in voiceData) {
+      state.voice.pending_confirmation = voiceData.pending_confirmation || null;
+    } else if (state.voice.state !== "AWAITING_CONFIRMATION") {
+      state.voice.pending_confirmation = null;
+    }
+    renderVoiceUi();
+  }
+
+  function handleVoiceStateFrame(payload) {
+    if (!payload) return;
+    if (typeof payload.current_state === "string") {
+      state.voice.state = payload.current_state;
+      if (payload.current_state === "AWAITING_CONFIRMATION" && payload.detail) {
+        state.voice.pending_confirmation = { summary: payload.detail };
+      } else if (payload.current_state !== "AWAITING_CONFIRMATION") {
+        state.voice.pending_confirmation = null;
+      }
+    }
+    renderVoiceUi();
+  }
+
+  function handleVoiceTranscriptFrame(payload) {
+    if (!payload) return;
+    state.voice.last_transcript = payload;
+    renderVoiceUi();
+  }
+
+  function handleVoiceActionFrame(payload) {
+    if (!payload) return;
+    state.voice.last_action = payload;
+    if (payload.status === "awaiting_confirmation") {
+      state.voice.pending_confirmation = {
+        summary: payload.summary || payload.detail || "Acción pendiente",
+      };
+    } else if (
+      payload.status === "confirmed" ||
+      payload.status === "cancelled" ||
+      payload.status === "executed" ||
+      payload.status === "blocked" ||
+      payload.status === "failed"
+    ) {
+      state.voice.pending_confirmation = null;
+    }
+    renderVoiceUi();
+  }
+
+  async function refreshVoiceStatus() {
+    try {
+      const resp = await fetch("/api/voice/status");
+      if (!resp.ok) return;
+      applyVoiceStatus(await resp.json());
+    } catch {
+      // ignore transient offline error
+    }
+  }
+
+  async function refreshVoiceDevices(selectedDevice) {
+    try {
+      const resp = await fetch("/api/voice/devices");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      state.voiceDevices = Array.isArray(data.devices) ? data.devices : [];
+      populateVoiceDevices(
+        state.voiceDevices,
+        selectedDevice || (els.voiceInputDevice && els.voiceInputDevice.value) || state.voice.input_device
+      );
+    } catch {
+      // ignore transient offline error
+    }
+  }
+
+  async function triggerVoiceListen() {
+    try {
+      const resp = await fetch("/api/voice/listen", { method: "POST" });
+      if (!resp.ok) {
+        showAlert("VOICE", "El asistente de voz no está disponible en el servidor.", "warning");
+        return;
+      }
+      const data = await resp.json();
+      if (data.status) {
+        applyVoiceStatus(data.status);
+      }
+      if (!data.started && data.status && !data.status.enabled) {
+        setActiveConfigTab("voice");
+        showAlert(
+          "VOICE_OFF",
+          "Activa el asistente de voz en Configuración → Voz y guarda los cambios para usar Push-to-Talk.",
+          "info"
+        );
+      }
+    } catch {
+      showAlert("VOICE", "No se pudo conectar con el servidor local.", "error");
+    }
+  }
+
+  async function submitVoiceTextCommand() {
+    if (!els.voiceTestInput) return;
+    const text = els.voiceTestInput.value.trim();
+    if (!text) return;
+
+    if (els.voiceTestSendBtn) els.voiceTestSendBtn.disabled = true;
+    try {
+      const resp = await fetch("/api/voice/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        const detail = typeof data.detail === "string" ? data.detail : "Error procesando comando.";
+        showAlert("VOICE", detail, "warning");
+        return;
+      }
+      els.voiceTestInput.value = "";
+      if (data.action) {
+        state.voice.last_action = data.action;
+      }
+      if (data.status) {
+        applyVoiceStatus(data.status);
+      } else {
+        renderVoiceUi();
+      }
+    } catch {
+      showAlert("VOICE", "No se pudo enviar el comando de texto.", "error");
+    } finally {
+      if (els.voiceTestSendBtn) els.voiceTestSendBtn.disabled = false;
+    }
+  }
+
+  async function resolveVoiceConfirmation(decision) {
+    try {
+      const resp = await fetch("/api/voice/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision }),
+      });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (data.status) {
+        applyVoiceStatus(data.status);
+      }
+    } catch {
+      showAlert("VOICE", "No se pudo resolver la confirmación de voz.", "error");
     }
   }
 
@@ -751,6 +1357,9 @@
     }
 
     hydrateConfigForm(payload.config, payload.audio ? payload.audio.available_sessions : []);
+    if (payload.voice) {
+      applyVoiceStatus(payload.voice);
+    }
     if (!state.lastLandmarks || !payload.camera_enabled) {
       drawStage(null);
     }
@@ -792,6 +1401,15 @@
       case "media/now_playing":
         updateNowPlaying(msg.payload);
         break;
+      case "voice/state":
+        handleVoiceStateFrame(msg.payload);
+        break;
+      case "voice/transcript":
+        handleVoiceTranscriptFrame(msg.payload);
+        break;
+      case "voice/action":
+        handleVoiceActionFrame(msg.payload);
+        break;
       case "error/status":
         if (msg.payload && msg.payload.code !== "OK") {
           showAlert(msg.payload.code, msg.payload.message, msg.payload.severity || "warning");
@@ -826,6 +1444,7 @@
           "media/now_playing",
         ],
       });
+      refreshVoiceStatus();
     });
 
     ws.addEventListener("message", (event) => {
@@ -891,6 +1510,30 @@
           .map((item) => (item.includes("://") ? item : `chrome-extension://${item}`))
       : [];
 
+    const voicePayload = {
+      enabled: Boolean(els.voiceEnabled && els.voiceEnabled.checked),
+      ducking_enabled: Boolean(els.voiceDuckingEnabled && els.voiceDuckingEnabled.checked),
+      wake_word_enabled: Boolean(els.voiceWakeWordEnabled && els.voiceWakeWordEnabled.checked),
+      wake_word: (els.voiceWakeWord && els.voiceWakeWord.value) || "hey_jarvis",
+      llm_provider: (els.voiceLlmProvider && els.voiceLlmProvider.value) || "groq",
+      ducking_level: Number(
+        els.sliders.voiceDuckingLevel ? els.sliders.voiceDuckingLevel.input.value : 0.2
+      ),
+      ptt_hotkey:
+        ((els.voicePttHotkey && els.voicePttHotkey.value) || "").trim() || "ctrl+alt+space",
+      whisper_model: (els.voiceWhisperModel && els.voiceWhisperModel.value) || "base",
+      language: (els.voiceLanguage && els.voiceLanguage.value) || "es",
+      stt_provider: (els.voiceSttProvider && els.voiceSttProvider.value) || "auto",
+      input_device: (els.voiceInputDevice && els.voiceInputDevice.value) || "default",
+    };
+
+    const rawGroqKey = ((els.voiceGroqApiKey && els.voiceGroqApiKey.value) || "").trim();
+    if (rawGroqKey !== "") {
+      voicePayload.groq_api_key = rawGroqKey;
+    } else if (state.voiceClearGroqKeyPending) {
+      voicePayload.groq_api_key = "";
+    }
+
     return {
       camera: {
         mirror_x: Boolean(els.mirrorX.checked),
@@ -911,6 +1554,7 @@
       },
       gesture_map: gestureMap,
       allowed_extension_origins: allowedOrigins,
+      voice: voicePayload,
     };
   }
 
@@ -928,6 +1572,34 @@
         await fetch("/api/camera/toggle", { method: "POST" });
       }
     });
+
+    if (els.topbarVoiceBtn) {
+      els.topbarVoiceBtn.addEventListener("click", triggerVoiceListen);
+    }
+    if (els.voiceListenBtn) {
+      els.voiceListenBtn.addEventListener("click", triggerVoiceListen);
+    }
+    if (els.voiceTestSendBtn) {
+      els.voiceTestSendBtn.addEventListener("click", submitVoiceTextCommand);
+    }
+    if (els.voiceTestInput) {
+      els.voiceTestInput.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          submitVoiceTextCommand();
+        }
+      });
+    }
+    if (els.voiceConfirmYesBtn) {
+      els.voiceConfirmYesBtn.addEventListener("click", () => {
+        resolveVoiceConfirmation("confirm");
+      });
+    }
+    if (els.voiceConfirmNoBtn) {
+      els.voiceConfirmNoBtn.addEventListener("click", () => {
+        resolveVoiceConfirmation("cancel");
+      });
+    }
 
     els.muteBtn.addEventListener("click", async () => {
       try {
@@ -973,6 +1645,80 @@
         state.configDirty = true;
       });
     }
+    if (els.voiceEnabled) {
+      els.voiceEnabled.addEventListener("change", () => {
+        state.configDirty = true;
+      });
+    }
+    if (els.voiceDuckingEnabled) {
+      els.voiceDuckingEnabled.addEventListener("change", () => {
+        state.configDirty = true;
+      });
+    }
+    if (els.voiceWakeWordEnabled) {
+      els.voiceWakeWordEnabled.addEventListener("change", () => {
+        state.configDirty = true;
+      });
+    }
+    if (els.voiceWakeWord) {
+      els.voiceWakeWord.addEventListener("change", () => {
+        state.configDirty = true;
+      });
+    }
+    if (els.voiceLlmProvider) {
+      els.voiceLlmProvider.addEventListener("change", () => {
+        state.configDirty = true;
+      });
+    }
+    if (els.voicePttHotkey) {
+      els.voicePttHotkey.addEventListener("input", () => {
+        state.configDirty = true;
+      });
+    }
+    if (els.voiceWhisperModel) {
+      els.voiceWhisperModel.addEventListener("change", () => {
+        state.configDirty = true;
+      });
+    }
+    if (els.voiceLanguage) {
+      els.voiceLanguage.addEventListener("change", () => {
+        state.configDirty = true;
+      });
+    }
+    if (els.voiceSttProvider) {
+      els.voiceSttProvider.addEventListener("change", () => {
+        state.configDirty = true;
+      });
+    }
+    if (els.voiceInputDevice) {
+      els.voiceInputDevice.addEventListener("change", () => {
+        state.configDirty = true;
+      });
+    }
+    if (els.refreshMicsBtn) {
+      els.refreshMicsBtn.addEventListener("click", () => {
+        refreshVoiceDevices();
+      });
+    }
+    if (els.voiceGroqApiKey) {
+      els.voiceGroqApiKey.addEventListener("input", () => {
+        state.configDirty = true;
+        if (els.voiceGroqApiKey.value.trim() !== "") {
+          state.voiceClearGroqKeyPending = false;
+          renderVoiceUi();
+        }
+      });
+    }
+    if (els.voiceClearGroqKeyBtn) {
+      els.voiceClearGroqKeyBtn.addEventListener("click", () => {
+        if (els.voiceGroqApiKey) {
+          els.voiceGroqApiKey.value = "";
+        }
+        state.voiceClearGroqKeyPending = true;
+        state.configDirty = true;
+        renderVoiceUi();
+      });
+    }
 
     els.configForm.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -996,8 +1742,17 @@
           setConfigFeedback(detail, "error");
           return;
         }
+        if (els.voiceGroqApiKey) {
+          els.voiceGroqApiKey.value = "";
+        }
+        state.voiceClearGroqKeyPending = false;
         state.configDirty = false;
+        if (body && body.voice && typeof body.voice.groq_api_key_set === "boolean") {
+          state.voice.groq_api_key_set = body.voice.groq_api_key_set;
+          renderVoiceUi();
+        }
         setConfigFeedback("Configuración aplicada y guardada en config.json.", "ok");
+        refreshVoiceStatus();
       } catch {
         setConfigFeedback("No se pudo conectar con el servidor local.", "error");
       }
@@ -1011,9 +1766,14 @@
           return;
         }
         const defaults = await resp.json();
+        if (els.voiceGroqApiKey) {
+          els.voiceGroqApiKey.value = "";
+        }
+        state.voiceClearGroqKeyPending = false;
         state.configDirty = false;
         hydrateConfigForm(defaults, []);
         setConfigFeedback("Valores por defecto restaurados.", "ok");
+        refreshVoiceStatus();
       } catch {
         setConfigFeedback("No se pudo conectar con el servidor local.", "error");
       }
@@ -2125,12 +2885,199 @@
     }
   }
 
+  // =========================================================================
+  // Obsidian Studio Parameter Tooltips
+  // =========================================================================
+  const tooltipState = {
+    activeAnchor: null,
+    pendingAnchor: null,
+    showTimer: null,
+  };
+
+  function resolveTooltipAnchor(node) {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return null;
+    const direct = node.closest("[data-tooltip-key]");
+    if (direct) return direct;
+    if (node.closest("input, select, textarea, button")) return null;
+    const labelWrap = node.closest(".field-label, .slider-head label, .map-label, .toggle-copy");
+    if (!labelWrap) return null;
+    return labelWrap.querySelector("[data-tooltip-key]");
+  }
+
+  function clearTooltipTimer() {
+    if (tooltipState.showTimer !== null) {
+      window.clearTimeout(tooltipState.showTimer);
+      tooltipState.showTimer = null;
+    }
+    tooltipState.pendingAnchor = null;
+  }
+
+  function hideTooltip() {
+    clearTooltipTimer();
+    if (tooltipState.activeAnchor) {
+      tooltipState.activeAnchor.classList.remove("is-tooltip-active");
+      tooltipState.activeAnchor.removeAttribute("aria-describedby");
+      tooltipState.activeAnchor = null;
+    }
+    if (!els.uiTooltip) return;
+    els.uiTooltip.classList.remove("is-visible", "is-below");
+    els.uiTooltip.setAttribute("aria-hidden", "true");
+    els.uiTooltip.hidden = true;
+  }
+
+  function positionTooltip(anchor) {
+    if (!els.uiTooltip || !anchor) return;
+    const gap = 10;
+    const margin = 12;
+
+    const anchorRect = anchor.getBoundingClientRect();
+    const tipRect = els.uiTooltip.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+
+    let top = anchorRect.top - tipRect.height - gap;
+    let isBelow = false;
+    if (top < margin && anchorRect.bottom + gap + tipRect.height <= vh - margin) {
+      top = anchorRect.bottom + gap;
+      isBelow = true;
+    } else if (top < margin) {
+      // Pick whichever side has more room if viewport is tight
+      const spaceAbove = anchorRect.top - margin;
+      const spaceBelow = vh - anchorRect.bottom - margin;
+      if (spaceBelow >= spaceAbove) {
+        top = Math.min(vh - tipRect.height - margin, anchorRect.bottom + gap);
+        isBelow = true;
+      } else {
+        top = margin;
+        isBelow = false;
+      }
+    }
+
+    const anchorCenterX = anchorRect.left + anchorRect.width / 2;
+    let left = anchorCenterX - tipRect.width / 2;
+    const maxLeft = Math.max(margin, vw - tipRect.width - margin);
+    left = Math.max(margin, Math.min(maxLeft, left));
+
+    const arrowMin = 16;
+    const arrowMax = Math.max(arrowMin, tipRect.width - 16);
+    const arrowX = Math.max(arrowMin, Math.min(arrowMax, anchorCenterX - left));
+
+    els.uiTooltip.style.left = `${Math.round(left)}px`;
+    els.uiTooltip.style.top = `${Math.round(top)}px`;
+    els.uiTooltip.style.setProperty("--tooltip-arrow-x", `${Math.round(arrowX)}px`);
+    els.uiTooltip.classList.toggle("is-below", isBelow);
+  }
+
+  function showTooltip(anchor) {
+    if (!els.uiTooltip || !anchor || !anchor.isConnected) return;
+    const key = anchor.dataset.tooltipKey;
+    const spec = key ? PARAM_TOOLTIPS[key] : null;
+    if (!spec) return;
+
+    if (tooltipState.activeAnchor && tooltipState.activeAnchor !== anchor) {
+      tooltipState.activeAnchor.classList.remove("is-tooltip-active");
+      tooltipState.activeAnchor.removeAttribute("aria-describedby");
+    }
+
+    tooltipState.activeAnchor = anchor;
+    anchor.classList.add("is-tooltip-active");
+    anchor.setAttribute("aria-describedby", "uiTooltip");
+
+    if (els.uiTooltipTitle) els.uiTooltipTitle.textContent = spec.title || "";
+    if (els.uiTooltipKey) els.uiTooltipKey.textContent = spec.key || key;
+    if (els.uiTooltipBody) els.uiTooltipBody.textContent = spec.body || "";
+    if (els.uiTooltipTip) els.uiTooltipTip.textContent = spec.tip || "";
+
+    els.uiTooltip.classList.remove("is-visible");
+    els.uiTooltip.hidden = false;
+    els.uiTooltip.setAttribute("aria-hidden", "false");
+
+    positionTooltip(anchor);
+
+    // Trigger CSS transition on next frame
+    window.requestAnimationFrame(() => {
+      if (tooltipState.activeAnchor === anchor && els.uiTooltip && !els.uiTooltip.hidden) {
+        els.uiTooltip.classList.add("is-visible");
+      }
+    });
+  }
+
+  function scheduleTooltip(anchor) {
+    if (!anchor) return;
+    if (tooltipState.activeAnchor === anchor) return;
+    if (tooltipState.pendingAnchor === anchor) return;
+    clearTooltipTimer();
+    tooltipState.pendingAnchor = anchor;
+    tooltipState.showTimer = window.setTimeout(() => {
+      tooltipState.showTimer = null;
+      const target = tooltipState.pendingAnchor;
+      tooltipState.pendingAnchor = null;
+      if (target && target.isConnected) {
+        showTooltip(target);
+      }
+    }, 80);
+  }
+
+  function initTooltips() {
+    if (!els.uiTooltip) return;
+
+    document.addEventListener("mouseover", (event) => {
+      const anchor = resolveTooltipAnchor(event.target);
+      if (anchor) {
+        scheduleTooltip(anchor);
+      }
+    });
+
+    document.addEventListener("mouseout", (event) => {
+      const leaving = resolveTooltipAnchor(event.target);
+      if (!leaving) return;
+      const entering = resolveTooltipAnchor(event.relatedTarget);
+      if (entering === leaving) return;
+      if (tooltipState.activeAnchor === leaving || tooltipState.pendingAnchor === leaving) {
+        hideTooltip();
+      }
+    });
+
+    document.addEventListener("focusin", (event) => {
+      const target = event.target;
+      if (target && target.nodeType === Node.ELEMENT_NODE && target.matches("[data-tooltip-key]")) {
+        clearTooltipTimer();
+        showTooltip(target);
+      }
+    });
+
+    document.addEventListener("focusout", (event) => {
+      const target = event.target;
+      if (target && target === tooltipState.activeAnchor) {
+        hideTooltip();
+      }
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && (tooltipState.activeAnchor || tooltipState.pendingAnchor)) {
+        hideTooltip();
+      }
+    });
+
+    document.addEventListener("pointerdown", () => {
+      if (tooltipState.activeAnchor || tooltipState.pendingAnchor) {
+        hideTooltip();
+      }
+    });
+
+    window.addEventListener("scroll", hideTooltip, true);
+    window.addEventListener("resize", hideTooltip);
+  }
+
   // Boot
   initConfigTabs();
   initGestureSelects();
+  initTooltips();
   bindEvents();
   initTutorialModal();
   drawStage(null);
   refreshAudioSessions();
+  refreshVoiceDevices();
+  refreshVoiceStatus();
   connectWebSocket();
 })();

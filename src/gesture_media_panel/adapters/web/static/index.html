@@ -42,6 +42,15 @@
           <span class="switch-label">Vista Cámara</span>
         </label>
 
+        <button type="button" class="btn btn-ghost btn-voice is-off" id="topbarVoiceBtn" title="Hablar con el asistente de voz (Push-to-Talk)">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path>
+            <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+            <line x1="12" y1="19" x2="12" y2="22"></line>
+          </svg>
+          <span>Voz</span>
+        </button>
+
         <button type="button" class="btn btn-ghost btn-tutorial" id="tutorialOpenBtn" title="Ver guía animada de gestos">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="10"></circle>
@@ -212,13 +221,14 @@
             <button type="button" class="seg-tab" role="tab" aria-selected="false" data-config-tab="gestures">Gestos</button>
             <button type="button" class="seg-tab" role="tab" aria-selected="false" data-config-tab="sensitivity">Sensibilidad</button>
             <button type="button" class="seg-tab" role="tab" aria-selected="false" data-config-tab="extension">Extensión</button>
+            <button type="button" class="seg-tab" role="tab" aria-selected="false" data-config-tab="voice">Voz</button>
           </div>
 
           <div class="tab-panels">
             <!-- Tab 1: General -->
             <div class="tab-panel" role="tabpanel" data-config-panel="general">
               <div class="field-row">
-                <label class="field-label" for="audioTargetSelect">Target de Audio (WASAPI)</label>
+                <label class="field-label" for="audioTargetSelect">Target de Audio (WASAPI) <code class="has-tooltip" data-tooltip-key="target_app" tabindex="0">target_app</code></label>
                 <div class="inline-select">
                   <select id="audioTargetSelect" name="target_app">
                     <option value="master">System Master (Global)</option>
@@ -237,7 +247,7 @@
               <div class="toggle-list">
                 <label class="toggle-row">
                   <div class="toggle-copy">
-                    <span class="toggle-title">Fallback automático a Master</span>
+                    <span class="toggle-title">Fallback automático a Master <code class="has-tooltip" data-tooltip-key="fallback_to_master" tabindex="0">fallback_to_master</code></span>
                     <span class="toggle-desc">Usa el volumen global si la app objetivo no reproduce audio</span>
                   </div>
                   <span class="mini-switch">
@@ -248,8 +258,8 @@
 
                 <label class="toggle-row">
                   <div class="toggle-copy">
-                    <span class="toggle-title">Espejar eje X</span>
-                    <span class="toggle-desc">Invierte la cámara horizontalmente (<code>mirror_x</code>)</span>
+                    <span class="toggle-title">Espejar eje X <code class="has-tooltip" data-tooltip-key="mirror_x" tabindex="0">mirror_x</code></span>
+                    <span class="toggle-desc">Invierte la cámara horizontalmente como un espejo</span>
                   </div>
                   <span class="mini-switch">
                     <input type="checkbox" id="mirrorX" name="mirror_x" checked>
@@ -265,35 +275,35 @@
                 <div class="map-row">
                   <label class="map-label" for="mapVictory">
                     <span class="map-icon" aria-hidden="true">✌️</span>
-                    <span class="map-name">VICTORY</span>
+                    <code class="map-name has-tooltip" data-tooltip-key="gesture_VICTORY" tabindex="0">VICTORY</code>
                   </label>
                   <select id="mapVictory" data-gesture="VICTORY"></select>
                 </div>
                 <div class="map-row">
                   <label class="map-label" for="mapFist">
                     <span class="map-icon" aria-hidden="true">✊</span>
-                    <span class="map-name">CLOSED_FIST</span>
+                    <code class="map-name has-tooltip" data-tooltip-key="gesture_CLOSED_FIST" tabindex="0">CLOSED_FIST</code>
                   </label>
                   <select id="mapFist" data-gesture="CLOSED_FIST"></select>
                 </div>
                 <div class="map-row">
                   <label class="map-label" for="mapSwipeRight">
                     <span class="map-icon" aria-hidden="true">👉</span>
-                    <span class="map-name">SWIPE_RIGHT</span>
+                    <code class="map-name has-tooltip" data-tooltip-key="gesture_SWIPE_RIGHT" tabindex="0">SWIPE_RIGHT</code>
                   </label>
                   <select id="mapSwipeRight" data-gesture="SWIPE_RIGHT"></select>
                 </div>
                 <div class="map-row">
                   <label class="map-label" for="mapSwipeLeft">
                     <span class="map-icon" aria-hidden="true">👈</span>
-                    <span class="map-name">SWIPE_LEFT</span>
+                    <code class="map-name has-tooltip" data-tooltip-key="gesture_SWIPE_LEFT" tabindex="0">SWIPE_LEFT</code>
                   </label>
                   <select id="mapSwipeLeft" data-gesture="SWIPE_LEFT"></select>
                 </div>
                 <div class="map-row">
                   <label class="map-label" for="mapPalmTap">
                     <span class="map-icon" aria-hidden="true">🖐️</span>
-                    <span class="map-name">OPEN_PALM_TAP</span>
+                    <code class="map-name has-tooltip" data-tooltip-key="gesture_OPEN_PALM_TAP" tabindex="0">OPEN_PALM_TAP</code>
                   </label>
                   <select id="mapPalmTap" data-gesture="OPEN_PALM_TAP"></select>
                 </div>
@@ -307,7 +317,7 @@
 
                 <div class="slider-field">
                   <div class="slider-head">
-                    <label for="wakeHoldMs">Hold Clutch <code>wake_hold_ms</code></label>
+                    <label for="wakeHoldMs">Hold Clutch <code class="has-tooltip" data-tooltip-key="wake_hold_ms" tabindex="0">wake_hold_ms</code></label>
                     <output id="wakeHoldMsOut">350 ms</output>
                   </div>
                   <input type="range" id="wakeHoldMs" min="100" max="1000" step="25" value="350">
@@ -315,7 +325,7 @@
 
                 <div class="slider-field">
                   <div class="slider-head">
-                    <label for="pinchEnter">Pinch Entrada <code>pinch_enter</code></label>
+                    <label for="pinchEnter">Pinch Entrada <code class="has-tooltip" data-tooltip-key="pinch_enter" tabindex="0">pinch_enter</code></label>
                     <output id="pinchEnterOut">0.32</output>
                   </div>
                   <input type="range" id="pinchEnter" min="0.10" max="0.60" step="0.01" value="0.32">
@@ -323,7 +333,7 @@
 
                 <div class="slider-field">
                   <div class="slider-head">
-                    <label for="pinchExit">Pinch Salida <code>pinch_exit</code></label>
+                    <label for="pinchExit">Pinch Salida <code class="has-tooltip" data-tooltip-key="pinch_exit" tabindex="0">pinch_exit</code></label>
                     <output id="pinchExitOut">0.48</output>
                   </div>
                   <input type="range" id="pinchExit" min="0.20" max="0.90" step="0.01" value="0.48">
@@ -331,7 +341,7 @@
 
                 <div class="slider-field">
                   <div class="slider-head">
-                    <label for="swipeMinDx">Distancia Swipe <code>swipe_min_dx</code></label>
+                    <label for="swipeMinDx">Distancia Swipe <code class="has-tooltip" data-tooltip-key="swipe_min_dx" tabindex="0">swipe_min_dx</code></label>
                     <output id="swipeMinDxOut">0.18</output>
                   </div>
                   <input type="range" id="swipeMinDx" min="0.08" max="0.40" step="0.01" value="0.18">
@@ -343,7 +353,7 @@
 
                 <div class="slider-field">
                   <div class="slider-head">
-                    <label for="deadzoneY">Zona Muerta <code>deadzone_y</code></label>
+                    <label for="deadzoneY">Zona Muerta <code class="has-tooltip" data-tooltip-key="deadzone_y" tabindex="0">deadzone_y</code></label>
                     <output id="deadzoneYOut">0.015</output>
                   </div>
                   <input type="range" id="deadzoneY" min="0.000" max="0.060" step="0.005" value="0.015">
@@ -351,7 +361,7 @@
 
                 <div class="slider-field">
                   <div class="slider-head">
-                    <label for="verticalSpan">Recorrido Volumen <code>vertical_span</code></label>
+                    <label for="verticalSpan">Recorrido Volumen <code class="has-tooltip" data-tooltip-key="vertical_span" tabindex="0">vertical_span</code></label>
                     <output id="verticalSpanOut">0.35</output>
                   </div>
                   <input type="range" id="verticalSpan" min="0.15" max="0.70" step="0.01" value="0.35">
@@ -359,7 +369,7 @@
 
                 <div class="slider-field">
                   <div class="slider-head">
-                    <label for="seekScrubSpanSeconds" title="Cuántos segundos recorre un arrastre horizontal completo">Rango Scrub <code>seek_scrub_span_seconds</code></label>
+                    <label for="seekScrubSpanSeconds">Rango Scrub <code class="has-tooltip" data-tooltip-key="seek_scrub_span_seconds" tabindex="0">seek_scrub_span_seconds</code></label>
                     <output id="seekScrubSpanSecondsOut">60 s</output>
                   </div>
                   <input type="range" id="seekScrubSpanSeconds" min="10" max="180" step="5" value="60">
@@ -367,7 +377,7 @@
 
                 <div class="slider-field">
                   <div class="slider-head">
-                    <label for="seekHorizontalSpan">Ancho Scrub <code>seek_horizontal_span</code></label>
+                    <label for="seekHorizontalSpan">Ancho Scrub <code class="has-tooltip" data-tooltip-key="seek_horizontal_span" tabindex="0">seek_horizontal_span</code></label>
                     <output id="seekHorizontalSpanOut">0.35</output>
                   </div>
                   <input type="range" id="seekHorizontalSpan" min="0.15" max="0.65" step="0.05" value="0.35">
@@ -386,7 +396,7 @@
               </div>
 
               <div class="field-row">
-                <label class="field-label" for="extensionOrigins">Orígenes autorizados <code>allowed_extension_origins</code></label>
+                <label class="field-label" for="extensionOrigins">Orígenes autorizados <code class="has-tooltip" data-tooltip-key="allowed_extension_origins" tabindex="0">allowed_extension_origins</code></label>
                 <input
                   type="text"
                   class="text-input"
@@ -399,6 +409,202 @@
                 <p class="field-helper">
                   Pega el ID o URL de la extensión Chrome/Edge separado por comas para habilitar scrub continuo.
                 </p>
+              </div>
+            </div>
+
+            <!-- Tab 5: Voz -->
+            <div class="tab-panel" role="tabpanel" data-config-panel="voice" hidden>
+              <div class="voice-live-card">
+                <div class="voice-status-row">
+                  <div class="voice-status-meta">
+                    <span class="voice-state-badge voice-OFF" id="voiceStateBadge">OFF</span>
+                    <span class="voice-hotkey-chip" id="voiceHotkeyBadge" title="Atajo global Push-to-Talk">Ctrl+Alt+Space</span>
+                  </div>
+                  <button type="button" class="btn btn-primary btn-voice-listen" id="voiceListenBtn">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path>
+                      <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+                      <line x1="12" y1="19" x2="12" y2="22"></line>
+                    </svg>
+                    <span>Hablar ahora</span>
+                  </button>
+                </div>
+
+                <div class="voice-confirm-bar" id="voiceConfirmBar" hidden role="alert">
+                  <div class="voice-confirm-copy">
+                    <span class="voice-confirm-kicker">Confirmación pendiente</span>
+                    <strong class="voice-confirm-summary" id="voiceConfirmSummary"></strong>
+                  </div>
+                  <div class="voice-confirm-actions">
+                    <button type="button" class="btn btn-primary btn-xs" id="voiceConfirmYesBtn">Confirmar</button>
+                    <button type="button" class="btn btn-ghost btn-xs" id="voiceConfirmNoBtn">Cancelar</button>
+                  </div>
+                </div>
+
+                <div class="voice-output-box">
+                  <div class="voice-output-row">
+                    <span class="voice-output-label">Última transcripción</span>
+                    <span class="voice-output-val" id="voiceTranscriptOut">—</span>
+                  </div>
+                  <div class="voice-output-row">
+                    <span class="voice-output-label">Última acción</span>
+                    <span class="voice-output-val" id="voiceActionOut">—</span>
+                  </div>
+                </div>
+
+                <div class="voice-test-row">
+                  <input
+                    type="text"
+                    class="text-input"
+                    id="voiceTestInput"
+                    placeholder="Ej: abrí VS Code · buscá lofi en YouTube · brillo al 60"
+                    maxlength="300"
+                    autocomplete="off"
+                    aria-label="Probar comando de voz por texto"
+                  >
+                  <button type="button" class="btn btn-ghost btn-voice-send" id="voiceTestSendBtn">Enviar</button>
+                </div>
+              </div>
+
+              <div class="toggle-list">
+                <label class="toggle-row">
+                  <div class="toggle-copy">
+                    <span class="toggle-title">Activar asistente de voz <code class="has-tooltip" data-tooltip-key="voice_enabled" tabindex="0">voice_enabled</code></span>
+                    <span class="toggle-desc">Habilita Push-to-Talk local y enrutado rápido de comandos</span>
+                  </div>
+                  <span class="mini-switch">
+                    <input type="checkbox" id="voiceEnabled" name="voice_enabled">
+                    <span class="mini-switch-track"></span>
+                  </span>
+                </label>
+
+                <label class="toggle-row">
+                  <div class="toggle-copy">
+                    <span class="toggle-title">Auto-ducking al escuchar <code class="has-tooltip" data-tooltip-key="ducking_enabled" tabindex="0">ducking_enabled</code></span>
+                    <span class="toggle-desc">Atenúa la música mientras capturás tu comando de voz</span>
+                  </div>
+                  <span class="mini-switch">
+                    <input type="checkbox" id="voiceDuckingEnabled" name="voice_ducking_enabled" checked>
+                    <span class="mini-switch-track"></span>
+                  </span>
+                </label>
+
+                <label class="toggle-row">
+                  <div class="toggle-copy">
+                    <span class="toggle-title">Frase clave manos libres (Wake Word) <code class="has-tooltip" data-tooltip-key="wake_word_enabled" tabindex="0">wake_word_enabled</code></span>
+                    <span class="toggle-desc">Activa la escucha continua sin presionar teclas</span>
+                  </div>
+                  <span class="mini-switch">
+                    <input type="checkbox" id="voiceWakeWordEnabled" name="voice_wake_word_enabled">
+                    <span class="mini-switch-track"></span>
+                  </span>
+                </label>
+              </div>
+
+              <div class="field-row">
+                <label class="field-label" for="voiceWakeWord">Frase clave <code class="has-tooltip" data-tooltip-key="wake_word" tabindex="0">wake_word</code></label>
+                <select id="voiceWakeWord" name="voice_wake_word">
+                  <option value="hey_jarvis" selected>Hey Jarvis</option>
+                  <option value="alexa">Alexa</option>
+                  <option value="hey_mycroft">Hey Mycroft</option>
+                </select>
+              </div>
+
+              <div class="slider-group">
+                <div class="slider-field">
+                  <div class="slider-head">
+                    <label for="voiceDuckingLevel">Nivel de ducking <code class="has-tooltip" data-tooltip-key="ducking_level" tabindex="0">ducking_level</code></label>
+                    <output id="voiceDuckingLevelOut">20%</output>
+                  </div>
+                  <input type="range" id="voiceDuckingLevel" min="0.00" max="0.60" step="0.05" value="0.20">
+                </div>
+              </div>
+
+              <div class="field-row">
+                <label class="field-label" for="voiceInputDevice">Micrófono <code class="has-tooltip" data-tooltip-key="input_device" tabindex="0">input_device</code></label>
+                <div class="inline-select">
+                  <select id="voiceInputDevice" name="voice_input_device">
+                    <option value="default">Predeterminado de Windows</option>
+                  </select>
+                  <button type="button" class="btn btn-icon-sm" id="refreshMicsBtn" title="Refrescar micrófonos" aria-label="Refrescar micrófonos">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+                      <path d="M3 3v5h5"></path>
+                      <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+                      <path d="M16 16h5v5"></path>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="field-row">
+                <label class="field-label" for="voiceSttProvider">Motor STT <code class="has-tooltip" data-tooltip-key="stt_provider" tabindex="0">stt_provider</code></label>
+                <select id="voiceSttProvider" name="voice_stt_provider">
+                  <option value="auto" selected>Automático (Groq → Local)</option>
+                  <option value="groq">Groq Cloud (~300ms)</option>
+                  <option value="local">Local Offline (Whisper)</option>
+                </select>
+              </div>
+
+              <div class="field-row">
+                <label class="field-label" for="voiceLlmProvider">Planificador LLM <code class="has-tooltip" data-tooltip-key="llm_provider" tabindex="0">llm_provider</code></label>
+                <select id="voiceLlmProvider" name="voice_llm_provider">
+                  <option value="groq" selected>Groq LLM (llama-3.3-70b gratis)</option>
+                  <option value="ollama">Ollama local</option>
+                  <option value="none">Desactivado (solo carril rápido)</option>
+                </select>
+              </div>
+
+              <div class="field-row">
+                <div class="voice-key-head">
+                  <label class="field-label" for="voiceGroqApiKey">Groq API Key <code class="has-tooltip" data-tooltip-key="groq_api_key" tabindex="0">groq_api_key</code></label>
+                  <span class="voice-key-status" id="voiceGroqKeyStatus">Sin key — usará Whisper local</span>
+                </div>
+                <div class="voice-key-row">
+                  <input
+                    type="password"
+                    class="text-input"
+                    id="voiceGroqApiKey"
+                    name="voice_groq_api_key"
+                    placeholder="gsk_... (gratis en console.groq.com)"
+                    autocomplete="off"
+                    spellcheck="false"
+                  >
+                  <button type="button" class="btn btn-ghost btn-xs" id="voiceClearGroqKeyBtn">Limpiar</button>
+                </div>
+              </div>
+
+              <div class="field-row">
+                <label class="field-label" for="voicePttHotkey">Atajo Push-to-Talk <code class="has-tooltip" data-tooltip-key="ptt_hotkey" tabindex="0">ptt_hotkey</code></label>
+                <input
+                  type="text"
+                  class="text-input"
+                  id="voicePttHotkey"
+                  name="voice_ptt_hotkey"
+                  value="ctrl+alt+space"
+                  placeholder="ctrl+alt+space"
+                  autocomplete="off"
+                  spellcheck="false"
+                >
+              </div>
+
+              <div class="voice-select-grid">
+                <div class="field-row">
+                  <label class="field-label" for="voiceWhisperModel">Modelo Whisper <code class="has-tooltip" data-tooltip-key="whisper_model" tabindex="0">whisper_model</code></label>
+                  <select id="voiceWhisperModel" name="voice_whisper_model">
+                    <option value="tiny">tiny (ultra rápido)</option>
+                    <option value="base" selected>base (equilibrado)</option>
+                    <option value="small">small (más preciso)</option>
+                  </select>
+                </div>
+
+                <div class="field-row">
+                  <label class="field-label" for="voiceLanguage">Idioma <code class="has-tooltip" data-tooltip-key="language" tabindex="0">language</code></label>
+                  <select id="voiceLanguage" name="voice_language">
+                    <option value="es" selected>Español (es)</option>
+                    <option value="en">English (en)</option>
+                  </select>
+                </div>
               </div>
             </div>
           </div>
@@ -489,6 +695,16 @@
         </div>
       </div>
     </div>
+  </div>
+
+  <!-- Obsidian Studio Parameter Tooltip -->
+  <div id="uiTooltip" class="ui-tooltip" role="tooltip" aria-hidden="true" hidden>
+    <div class="ui-tooltip-header">
+      <span id="uiTooltipTitle" class="ui-tooltip-title"></span>
+      <code id="uiTooltipKey" class="ui-tooltip-key"></code>
+    </div>
+    <p id="uiTooltipBody" class="ui-tooltip-body"></p>
+    <p id="uiTooltipTip" class="ui-tooltip-tip"></p>
   </div>
 
   <script src="/static/app.js" defer></script>

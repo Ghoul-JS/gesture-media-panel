@@ -1010,3 +1010,50 @@ def test_scrub_skips_extension_for_explicit_spotify_and_prioritizes_active_smtc_
     assert (r3.handled, r3.routed_via, r3.fallback_used) == (True, "browser_extension", False)
     assert [c[0] for c in ext_scrub.calls] == ["start", "end"]
     assert smtc_scrub.calls == []
+
+
+def test_voice_listen_command_routes_to_voice_trigger_fn() -> None:
+    audio = FakeAudioController()
+    os_media = FakeMediaController()
+    publisher = FakeRoutePublisher()
+    trigger_sources: list[str] = []
+
+    dispatcher = CommandDispatcher(
+        audio_controller=audio,
+        media_controller=os_media,
+        event_publisher=publisher,  # type: ignore[arg-type]
+    )
+
+    ev = MediaCommandEvent(
+        timestamp_ms=500,
+        command=MediaCommand.VOICE_LISTEN,
+        source_gesture=GestureType.OPEN_PALM_TAP,
+        target_app="master",
+    )
+
+    # Without voice trigger configured -> unhandled
+    res_unwired = dispatcher.dispatch(ev)
+    assert res_unwired.handled is False
+    assert res_unwired.routed_via == "none"
+    assert res_unwired.command is MediaCommand.VOICE_LISTEN
+    assert os_media.calls == []
+
+    # Attach voice trigger at runtime -> invokes fn("gesture") with routed_via="voice_trigger"
+    def fake_trigger(source: str) -> bool:
+        trigger_sources.append(source)
+        return True
+
+    dispatcher.set_voice_trigger(fake_trigger)
+    res_ok = dispatcher.dispatch(ev)
+    assert res_ok.handled is True
+    assert res_ok.routed_via == "voice_trigger"
+    assert res_ok.command is MediaCommand.VOICE_LISTEN
+    assert trigger_sources == ["gesture"]
+    assert publisher.routes[-1][1] == "voice_trigger"
+
+    # Trigger returns False (voice disabled or busy) -> handled=False, routed_via="none"
+    dispatcher.set_voice_trigger(lambda _src: False)
+    res_busy = dispatcher.dispatch(ev)
+    assert res_busy.handled is False
+    assert res_busy.routed_via == "none"
+    assert os_media.calls == []

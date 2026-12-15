@@ -37,6 +37,8 @@ from gesture_media_panel.domain.models import (
     NowPlayingTrack,
     SystemHealthState,
 )
+from gesture_media_panel.domain.voice_events import VoiceActionEvent
+from gesture_media_panel.domain.voice_models import ActionRisk
 
 
 class FakeVisionOrchestrator:
@@ -182,6 +184,7 @@ def _build_test_stack(
     *,
     allowed_extension_origins: tuple[str, ...] = (),
     smtc_available: bool = False,
+    voice_orchestrator: Any | None = None,
 ) -> tuple[
     Any,
     JsonConfigRepository,
@@ -206,6 +209,7 @@ def _build_test_stack(
         vision_orchestrator=vision,
         audio_controller=audio,
         command_dispatcher=dispatcher,
+        voice_orchestrator=voice_orchestrator,
         now_playing_provider=now_playing,
         extension_registry=ExtensionRegistry(),
         initial_config=cfg,
@@ -630,6 +634,21 @@ def test_static_web_panel_served_cleanly_without_cdn_or_eager_mjpeg(tmp_path: Pa
     assert 'id="tutorialModal"' in html
     assert 'id="tutorialCanvas"' in html
     assert 'id="tutorialOpenBtn"' in html
+    assert 'id="topbarVoiceBtn"' in html
+    assert 'id="voiceListenBtn"' in html
+    assert 'id="voiceSttProvider"' in html
+    assert 'id="voiceInputDevice"' in html
+    assert 'id="voiceGroqApiKey"' in html
+    assert 'id="voiceGroqKeyStatus"' in html
+    assert 'id="voiceClearGroqKeyBtn"' in html
+    assert 'id="refreshMicsBtn"' in html
+    assert 'id="voiceWakeWordEnabled"' in html
+    assert 'id="voiceWakeWord"' in html
+    assert 'id="voiceLlmProvider"' in html
+    assert 'data-config-tab="voice"' in html
+    assert 'id="uiTooltip"' in html
+    assert 'data-tooltip-key="ducking_level"' in html
+    assert 'style="' not in html
 
 
 # ---------------------------------------------------------------------------
@@ -870,3 +889,306 @@ def test_websocket_extension_bridge_rejects_non_browser_targets_and_allows_opera
         loop.call_soon_threadsafe(loop.stop)
         loop_thread.join(timeout=2.0)
         loop.close()
+
+
+# ---------------------------------------------------------------------------
+# Voice Assistant REST Endpoints & Anti-CSWSH Origin Security
+# ---------------------------------------------------------------------------
+
+
+class FakeVoiceOrchestrator:
+    def __init__(self, config: AppConfig | None = None) -> None:
+        self.config = config or AppConfig()
+        self.state = "IDLE" if self.config.voice.enabled else "OFF"
+        self.config_updates: list[AppConfig] = []
+        self.listen_sources: list[str] = []
+        self.commands: list[str] = []
+        self.confirmations: list[str] = []
+        self.pending_summary: str | None = None
+
+    def update_config(self, config: AppConfig) -> None:
+        self.config = config
+        self.config_updates.append(config)
+        self.state = "IDLE" if config.voice.enabled else "OFF"
+
+    def trigger_listen_async(self, source: str = "manual") -> bool:
+        self.listen_sources.append(source)
+        if not self.config.voice.enabled:
+            return False
+        self.state = "CAPTURING"
+        return True
+
+    def trigger_text_command(self, text: str) -> VoiceActionEvent:
+        self.commands.append(text)
+        if "apagar" in text.lower():
+            self.state = "AWAITING_CONFIRMATION"
+            self.pending_summary = "Shutdown PC"
+            return VoiceActionEvent(
+                transcript=text,
+                tool_name="system_shutdown",
+                risk=ActionRisk.CONFIRM,
+                status="awaiting_confirmation",
+                summary="Shutdown PC",
+                timestamp_ms=123456,
+                detail="Confirmar apagado",
+            )
+        return VoiceActionEvent(
+            transcript=text,
+            tool_name="set_volume",
+            risk=ActionRisk.SAFE,
+            status="executed",
+            summary="Set volume to 40%",
+            timestamp_ms=123456,
+            detail="volume=0.40 (spotify.exe)",
+        )
+
+    def resolve_pending_confirmation(self, decision: str) -> VoiceActionEvent | None:
+        self.confirmations.append(decision)
+        if self.pending_summary is None:
+            return None
+        summary = self.pending_summary
+        self.pending_summary = None
+        self.state = "IDLE"
+        return VoiceActionEvent(
+            transcript=summary,
+            tool_name="system_shutdown",
+            risk=ActionRisk.CONFIRM,
+            status="confirmed" if decision == "confirm" else "cancelled",
+            summary=summary,
+            timestamp_ms=123457,
+            detail=f"decision={decision}",
+        )
+
+    def get_status(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.config.voice.enabled),
+            "state": self.state,
+            "stt_available": True,
+            "mic_available": True,
+            "ptt_hotkey": self.config.voice.ptt_hotkey,
+            "language": self.config.voice.language,
+            "whisper_model": self.config.voice.whisper_model,
+            "ducking_enabled": bool(self.config.voice.ducking_enabled),
+            "last_transcript": None,
+            "last_action": None,
+            "pending_confirmation": (
+                {"summary": self.pending_summary} if self.pending_summary else None
+            ),
+        }
+
+
+def test_voice_endpoints_return_disabled_defaults_and_503_when_unwired(tmp_path: Path) -> None:
+    app, *_ = _build_test_stack(tmp_path, voice_orchestrator=None)
+    client = TestClient(app)
+
+    status_resp = client.get("/api/voice/status")
+    assert status_resp.status_code == 200
+    body = status_resp.json()
+    assert body["enabled"] is False
+    assert body["state"] == "OFF"
+
+    assert client.post("/api/voice/listen").status_code == 503
+    assert client.post("/api/voice/command", json={"text": "pausa"}).status_code == 503
+    assert client.post("/api/voice/confirm", json={"decision": "confirm"}).status_code == 503
+
+
+def test_voice_endpoints_happy_path_hot_config_and_validation(tmp_path: Path) -> None:
+    voice = FakeVoiceOrchestrator()
+    app, repo, *_ = _build_test_stack(tmp_path, voice_orchestrator=voice)
+    client = TestClient(app)
+    valid_headers = {"Origin": "http://127.0.0.1:8765"}
+
+    # GET /api/status includes live voice status
+    st = client.get("/api/status").json()
+    assert "voice" in st
+    assert st["voice"]["state"] == "OFF"
+
+    # Hot-apply voice config via PUT /api/config
+    cfg_resp = client.put(
+        "/api/config",
+        json={
+            "voice": {
+                "enabled": True,
+                "ptt_hotkey": "ctrl+shift+v",
+                "ducking_enabled": True,
+                "ducking_level": 0.25,
+                "whisper_model": "tiny",
+                "language": "en",
+            }
+        },
+    )
+    assert cfg_resp.status_code == 200
+    assert len(voice.config_updates) == 1
+    assert repo.load().voice.enabled is True
+    assert repo.load().voice.ptt_hotkey == "ctrl+shift+v"
+    assert client.get("/api/voice/status").json()["state"] == "IDLE"
+
+    # POST /api/voice/listen triggers async listen
+    listen_resp = client.post("/api/voice/listen", headers=valid_headers)
+    assert listen_resp.status_code == 200
+    assert listen_resp.json()["started"] is True
+    assert listen_resp.json()["status"]["state"] == "CAPTURING"
+    assert voice.listen_sources == ["web_ui"]
+
+    # POST /api/voice/command executes text command
+    cmd_resp = client.post(
+        "/api/voice/command",
+        json={"text": "poné el volumen al 40 en spotify"},
+        headers=valid_headers,
+    )
+    assert cmd_resp.status_code == 200
+    cmd_body = cmd_resp.json()
+    assert cmd_body["action"]["tool_name"] == "set_volume"
+    assert cmd_body["action"]["status"] == "executed"
+
+    # Validation errors -> 422
+    for bad_payload in ({"text": ""}, {"text": "   "}, {"text": "x" * 301}, {"text": 123}, {}):
+        assert (
+            client.post("/api/voice/command", json=bad_payload, headers=valid_headers).status_code
+            == 422
+        )
+
+    # Trigger confirmation flow & resolve via POST /api/voice/confirm
+    confirm_trigger = client.post(
+        "/api/voice/command",
+        json={"text": "apagar la pc"},
+        headers=valid_headers,
+    )
+    assert confirm_trigger.status_code == 200
+    assert confirm_trigger.json()["action"]["status"] == "awaiting_confirmation"
+    assert confirm_trigger.json()["status"]["pending_confirmation"] == {"summary": "Shutdown PC"}
+
+    bad_confirm = client.post(
+        "/api/voice/confirm",
+        json={"decision": "maybe"},
+        headers=valid_headers,
+    )
+    assert bad_confirm.status_code == 422
+
+    confirm_resp = client.post(
+        "/api/voice/confirm",
+        json={"decision": "confirm"},
+        headers=valid_headers,
+    )
+    assert confirm_resp.status_code == 200
+    assert confirm_resp.json()["action"]["status"] == "confirmed"
+    assert confirm_resp.json()["status"]["pending_confirmation"] is None
+    assert voice.confirmations == ["confirm"]
+
+
+def test_voice_post_endpoints_reject_cswsh_origins_with_403(tmp_path: Path) -> None:
+    voice = FakeVoiceOrchestrator()
+    app, *_ = _build_test_stack(tmp_path, voice_orchestrator=voice)
+    client = TestClient(app)
+
+    bad_origins = (
+        "https://evil.example",
+        "http://localhost:3000",
+        "null",
+        "http://127.0.0.1:9999",
+    )
+    for bad_origin in bad_origins:
+        headers = {"Origin": bad_origin}
+        assert client.post("/api/voice/listen", headers=headers).status_code == 403
+        assert (
+            client.post("/api/voice/command", json={"text": "pausa"}, headers=headers).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/voice/confirm",
+                json={"decision": "confirm"},
+                headers=headers,
+            ).status_code
+            == 403
+        )
+
+    assert voice.listen_sources == []
+    assert voice.commands == []
+    assert voice.confirmations == []
+
+
+def test_voice_devices_endpoint_and_config_masks_groq_api_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gesture_media_panel.adapters.web.server as server_mod
+
+    fake_devices = [
+        {
+            "id": "1",
+            "name": "USB Studio Mic",
+            "hostapi": "Windows WASAPI",
+            "samplerate": 48000,
+            "is_default": True,
+        },
+        {
+            "id": "4",
+            "name": "Headset Microphone",
+            "hostapi": "Windows WASAPI",
+            "samplerate": 44100,
+            "is_default": False,
+        },
+    ]
+    monkeypatch.setattr(server_mod, "list_input_devices", lambda: fake_devices)
+
+    voice = FakeVoiceOrchestrator()
+    app, repo, *_ = _build_test_stack(tmp_path, voice_orchestrator=voice)
+    client = TestClient(app)
+
+    # 1. GET /api/voice/devices returns normalized device list
+    dev_resp = client.get("/api/voice/devices")
+    assert dev_resp.status_code == 200
+    assert dev_resp.json() == {"devices": fake_devices}
+
+    # 2. PUT /api/config saves groq_api_key to disk but NEVER echoes it back over HTTP
+    secret_key = "gsk_super_secret_test_token_123"
+    put_resp = client.put(
+        "/api/config",
+        json={
+            "voice": {
+                "stt_provider": "groq",
+                "groq_api_key": secret_key,
+                "input_device": "1",
+                "ducking_level": 0.0,
+            }
+        },
+    )
+    assert put_resp.status_code == 200
+    put_body = put_resp.json()
+    assert put_body["voice"]["stt_provider"] == "groq"
+    assert put_body["voice"]["input_device"] == "1"
+    assert put_body["voice"]["ducking_level"] == 0.0
+    assert put_body["voice"]["groq_api_key"] == ""
+    assert put_body["voice"]["groq_api_key_set"] is True
+
+    # Real secret persists on disk
+    assert repo.load().voice.groq_api_key == secret_key
+
+    # 3. GET /api/config also masks groq_api_key
+    get_resp = client.get("/api/config")
+    assert get_resp.status_code == 200
+    get_body = get_resp.json()
+    assert get_body["voice"]["groq_api_key"] == ""
+    assert get_body["voice"]["groq_api_key_set"] is True
+    assert secret_key not in get_resp.text
+
+    # 4. Subsequent PUT omitting groq_api_key preserves the stored key
+    keep_resp = client.put("/api/config", json={"voice": {"language": "en"}})
+    assert keep_resp.status_code == 200
+    assert keep_resp.json()["voice"]["groq_api_key"] == ""
+    assert keep_resp.json()["voice"]["groq_api_key_set"] is True
+    assert repo.load().voice.groq_api_key == secret_key
+
+    # 5. Explicit empty groq_api_key clears the stored key
+    clear_resp = client.put("/api/config", json={"voice": {"groq_api_key": ""}})
+    assert clear_resp.status_code == 200
+    assert clear_resp.json()["voice"]["groq_api_key"] == ""
+    assert clear_resp.json()["voice"]["groq_api_key_set"] is False
+    assert repo.load().voice.groq_api_key == ""
+
+    # 6. POST /api/config/reset also returns masked voice fields
+    reset_resp = client.post("/api/config/reset")
+    assert reset_resp.status_code == 200
+    assert reset_resp.json()["voice"]["groq_api_key"] == ""
+    assert reset_resp.json()["voice"]["groq_api_key_set"] is False

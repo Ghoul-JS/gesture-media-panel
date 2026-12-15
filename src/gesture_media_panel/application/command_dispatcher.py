@@ -41,6 +41,7 @@ RouteSource = Literal[
     "win_smtc",
     "pycaw_wasapi",
     "browser_extension",
+    "voice_trigger",
     "none",
 ]
 
@@ -123,6 +124,7 @@ class CommandDispatcher:
         mute_fallback_to_sendinput: bool = False,
         on_dispatch: Callable[[DomainEvent, DispatchResult], None] | None = None,
         clock_s: Callable[[], float] | None = None,
+        voice_trigger_fn: Callable[[str], bool] | None = None,
     ) -> None:
         if extension_timeout_ms < 1:
             raise ValueError("extension_timeout_ms must be >= 1")
@@ -142,6 +144,7 @@ class CommandDispatcher:
         self._mute_fallback_to_sendinput = bool(mute_fallback_to_sendinput)
         self._on_dispatch = on_dispatch
         self._clock_s: Callable[[], float] = clock_s or time.monotonic
+        self._voice_trigger_fn: Callable[[str], bool] | None = voice_trigger_fn
 
         self._lock = threading.RLock()
         self._fallback_to_master: bool = cfg.volume.fallback_to_master
@@ -177,6 +180,11 @@ class CommandDispatcher:
         """Attach or detach an optional browser extension continuous scrub controller."""
         with self._lock:
             self._extension_scrub_controller = controller
+
+    def set_voice_trigger(self, fn: Callable[[str], bool] | None) -> None:
+        """Attach or detach a gesture-to-voice listen trigger callback at runtime."""
+        with self._lock:
+            self._voice_trigger_fn = fn
 
     def update_config(self, config: AppConfig) -> None:
         """Hot-apply updated volume target, master fallback policy, and thresholds."""
@@ -273,11 +281,28 @@ class CommandDispatcher:
             target = event.target_app or self._default_target_app
             extension_ctrl = self._optional_extension_controller
             seek_step_seconds = self._config.thresholds.seek_step_seconds
+            voice_trigger_fn = self._voice_trigger_fn
 
         if cmd == MediaCommand.NOOP:
             return DispatchResult(
                 handled=False,
                 routed_via="none",
+                latency_ms=self._elapsed_ms(start_s),
+                command=cmd,
+                target_app=target,
+            )
+
+        if cmd == MediaCommand.VOICE_LISTEN:
+            started = False
+            if voice_trigger_fn is not None:
+                try:
+                    started = bool(voice_trigger_fn("gesture"))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Voice trigger callback failed: %s", exc)
+                    started = False
+            return DispatchResult(
+                handled=started,
+                routed_via="voice_trigger" if started else "none",
                 latency_ms=self._elapsed_ms(start_s),
                 command=cmd,
                 target_app=target,

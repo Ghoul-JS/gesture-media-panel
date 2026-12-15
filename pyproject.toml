@@ -28,6 +28,11 @@ smtc = [
     "winrt-Windows.Media.Control",
     "winrt-runtime",
 ]
+voice = [
+    "sounddevice>=0.5.0",
+    "faster-whisper>=1.1.0",
+    "openwakeword>=0.6.0",
+]
 dev = [
     "pytest",
     "pytest-asyncio",

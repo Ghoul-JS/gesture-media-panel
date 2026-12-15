@@ -18,6 +18,12 @@ from gesture_media_panel.runtime_guard import ensure_supported_python
 
 logger = logging.getLogger(__name__)
 
+# Set safe Windows native-runtime defaults early before importing mediapipe,
+# onnxruntime, ctranslate2, or huggingface_hub.
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
 
 def configure_mplconfigdir(*, app_data_dir: Path | None = None) -> Path:
     """Set MPLCONFIGDIR inside %LOCALAPPDATA% before MediaPipe initializes."""
@@ -54,6 +60,7 @@ class ApplicationRuntime:
         command_dispatcher: Any,
         vision_orchestrator: Any,
         uvicorn_runner: Any,
+        voice_orchestrator: Any | None = None,
         tray_adapter: Any | None = None,
         now_playing_provider: Any | None = None,
         smtc_scrub_worker: Any | None = None,
@@ -66,6 +73,7 @@ class ApplicationRuntime:
         self.command_dispatcher = command_dispatcher
         self.vision_orchestrator = vision_orchestrator
         self.uvicorn_runner = uvicorn_runner
+        self.voice_orchestrator = voice_orchestrator
         self.tray_adapter = tray_adapter
         self.now_playing_provider = now_playing_provider
         self.smtc_scrub_worker = smtc_scrub_worker
@@ -106,6 +114,8 @@ class ApplicationRuntime:
                 if callable(set_url):
                     set_url(f"http://{self.uvicorn_runner.host}:{bound_port}/")
             self.vision_orchestrator.start()
+            if self.voice_orchestrator is not None:
+                self.voice_orchestrator.start()
             self._start_now_playing_poller()
         except Exception:
             self.shutdown()
@@ -166,6 +176,8 @@ class ApplicationRuntime:
             self.vision_orchestrator.stop,
             timeout_s=step_timeout_s,
         )
+        if self.voice_orchestrator is not None:
+            self._safe_call("VoiceOrchestrator.stop", self.voice_orchestrator.stop)
 
         # 2. Stop UvicornServer (should_exit = True, closes active WS & MJPEG streams)
         self._safe_call(
@@ -260,6 +272,15 @@ def build_application_runtime(
         OpenCVFrameSource,
         OpenCVMediaPipeVisionSource,
     )
+    from gesture_media_panel.adapters.voice import (
+        ChimePlayer,
+        GroqWhisperSTT,
+        HybridSpeechToText,
+        OpenAICompatibleIntentPlanner,
+        create_audio_capture,
+        create_speech_to_text,
+        create_wakeword_listener,
+    )
     from gesture_media_panel.adapters.web import (
         ExtensionRegistry,
         UvicornServerRunner,
@@ -271,6 +292,8 @@ def build_application_runtime(
         create_now_playing_provider,
     )
     from gesture_media_panel.adapters.windows.win32_sendinput import Win32ArrowSeekController
+    from gesture_media_panel.adapters.windows.win_hotkey import create_hotkey_listener
+    from gesture_media_panel.adapters.windows.win_os_actions import Win32OSActionExecutor
     from gesture_media_panel.adapters.windows.win_smtc import SMTCScrubWorker
     from gesture_media_panel.application import (
         CommandDispatcher,
@@ -278,6 +301,9 @@ def build_application_runtime(
         TelemetryHub,
         VisionOrchestrator,
     )
+    from gesture_media_panel.application.voice_orchestrator import VoiceOrchestrator
+    from gesture_media_panel.domain.voice_events import VoiceActionEvent
+    from gesture_media_panel.domain.voice_models import ActionRisk
 
     shutdown_event = threading.Event()
     config_repo = JsonConfigRepository(config_path=config_path)
@@ -324,6 +350,62 @@ def build_application_runtime(
         start_paused=start_paused,
     )
 
+    audio_capture = create_audio_capture(device=config.voice.input_device)
+    local_stt = create_speech_to_text(model_size=config.voice.whisper_model)
+    groq_stt = GroqWhisperSTT(
+        api_key=config.voice.groq_api_key,
+        model=config.voice.groq_stt_model,
+    )
+    stt = HybridSpeechToText(
+        local_stt=local_stt,
+        groq_stt=groq_stt,
+        provider=config.voice.stt_provider,
+    )
+    hotkey_listener = create_hotkey_listener()
+    chime_player = ChimePlayer(enabled=True)
+    intent_planner = OpenAICompatibleIntentPlanner(
+        api_key=config.voice.groq_api_key,
+        base_url=config.voice.llm_base_url,
+        model=config.voice.llm_model,
+        provider=config.voice.llm_provider,
+    )
+    wakeword_listener = create_wakeword_listener(
+        wake_word=config.voice.wake_word,
+        device=config.voice.input_device,
+    )
+
+    def _on_timer_finished(label: str) -> None:
+        telemetry_hub.publish_event(
+            VoiceActionEvent(
+                transcript="",
+                tool_name="set_timer",
+                risk=ActionRisk.SAFE,
+                status="executed",
+                summary=f"Temporizador terminado: {label}",
+                timestamp_ms=int(time.time() * 1000),
+            )
+        )
+
+    os_executor = Win32OSActionExecutor(
+        on_timer_finished=_on_timer_finished,
+        chime_fn=chime_player.play_timer_chime,
+    )
+    voice_orchestrator = VoiceOrchestrator(
+        audio_capture=audio_capture,
+        stt=stt,
+        audio_controller=audio_worker,
+        command_dispatcher=command_dispatcher,
+        config=config,
+        event_publisher=telemetry_hub,
+        intent_planner=intent_planner,
+        hotkey_listener=hotkey_listener,
+        os_executor=os_executor,
+        wakeword_listener=wakeword_listener,
+        chime_player=chime_player,
+        auto_warmup=True,
+    )
+    command_dispatcher.set_voice_trigger(voice_orchestrator.trigger_listen_async)
+
     extension_registry = ExtensionRegistry()
     app = create_web_app(
         config_repository=config_repo,
@@ -331,6 +413,7 @@ def build_application_runtime(
         vision_orchestrator=vision_orchestrator,
         audio_controller=audio_worker,
         command_dispatcher=command_dispatcher,
+        voice_orchestrator=voice_orchestrator,
         now_playing_provider=now_playing_provider,
         extension_registry=extension_registry,
         initial_config=config,
@@ -383,6 +466,7 @@ def build_application_runtime(
         command_dispatcher=command_dispatcher,
         vision_orchestrator=vision_orchestrator,
         uvicorn_runner=uvicorn_runner,
+        voice_orchestrator=voice_orchestrator,
         tray_adapter=tray_adapter,
         now_playing_provider=now_playing_provider,
         smtc_scrub_worker=smtc_scrub_worker,

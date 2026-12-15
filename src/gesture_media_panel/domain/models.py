@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
 
+from gesture_media_panel.domain.voice_models import VoiceConfig
+
 _PINCH_HYSTERESIS_MIN_MARGIN = 0.05
 _FLOAT_TOLERANCE = 1e-9
 
@@ -46,6 +48,8 @@ class MediaCommand(str, Enum):
     # Reserved for Phase 2 (Chrome/Edge Browser Extension):
     SEEK_FORWARD = "SEEK_FORWARD"
     SEEK_BACKWARD = "SEEK_BACKWARD"
+    # Phase 3 (Voice Assistant trigger from remappable gesture):
+    VOICE_LISTEN = "VOICE_LISTEN"
 
 
 class SystemHealthState(str, Enum):
@@ -285,6 +289,7 @@ class AppConfig:
     thresholds: GestureThresholds = field(default_factory=GestureThresholds)
     gesture_map: Mapping[GestureType, MediaCommand] = field(default_factory=default_gesture_map)
     allowed_extension_origins: tuple[str, ...] = ()
+    voice: VoiceConfig = field(default_factory=VoiceConfig)
 
     def __post_init__(self) -> None:
         if self.schema_version < 1:

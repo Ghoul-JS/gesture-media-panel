@@ -33,6 +33,13 @@ from gesture_media_panel.domain.models import (
     NowPlayingTrack,
     SystemHealthState,
 )
+from gesture_media_panel.domain.voice_events import (
+    VoiceActionEvent,
+    VoiceDomainEvent,
+    VoiceStateEvent,
+    VoiceTranscriptEvent,
+)
+from gesture_media_panel.domain.voice_models import VoiceState
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +112,27 @@ def _serialize_app_config(config: AppConfig) -> dict[str, Any]:
             gesture.value: command.value for gesture, command in config.gesture_map.items()
         },
         "allowed_extension_origins": list(config.allowed_extension_origins),
+        "voice": {
+            "enabled": config.voice.enabled,
+            "wake_word_enabled": config.voice.wake_word_enabled,
+            "wake_word": config.voice.wake_word,
+            "ptt_hotkey": config.voice.ptt_hotkey,
+            "language": config.voice.language,
+            "whisper_model": config.voice.whisper_model,
+            "ducking_enabled": config.voice.ducking_enabled,
+            "ducking_level": config.voice.ducking_level,
+            "silence_timeout_ms": config.voice.silence_timeout_ms,
+            "max_capture_ms": config.voice.max_capture_ms,
+            "confirmation_timeout_ms": config.voice.confirmation_timeout_ms,
+            "llm_provider": config.voice.llm_provider,
+            "llm_model": config.voice.llm_model,
+            "llm_base_url": config.voice.llm_base_url,
+            "tts_enabled": config.voice.tts_enabled,
+            "stt_provider": config.voice.stt_provider,
+            "groq_api_key_set": bool(config.voice.groq_api_key),
+            "groq_stt_model": config.voice.groq_stt_model,
+            "input_device": config.voice.input_device,
+        },
     }
 
 
@@ -279,6 +307,12 @@ class TelemetryHub:
         self._state_initialized: bool = False
         self._last_now_playing: NowPlayingTrack | None = None
 
+        # Voice assistant telemetry state (protected by self._lock)
+        self._last_voice_state: VoiceState = VoiceState.OFF
+        self._last_voice_detail: str = ""
+        self._last_voice_transcript: dict[str, Any] | None = None
+        self._last_voice_action: dict[str, Any] | None = None
+
         # Route tracking from CommandDispatcher (Phase 4 integration) + gesture coalescing
         self._recorded_routes: OrderedDict[int, str] = OrderedDict()
         self._pending_gesture_event: GestureEvent | None = None
@@ -316,6 +350,43 @@ class TelemetryHub:
     def last_now_playing(self) -> NowPlayingTrack | None:
         with self._lock:
             return self._last_now_playing
+
+    @property
+    def last_voice_state(self) -> VoiceState:
+        with self._lock:
+            return self._last_voice_state
+
+    @property
+    def last_voice_transcript(self) -> dict[str, Any] | None:
+        with self._lock:
+            return (
+                dict(self._last_voice_transcript)
+                if self._last_voice_transcript is not None
+                else None
+            )
+
+    @property
+    def last_voice_action(self) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self._last_voice_action) if self._last_voice_action is not None else None
+
+    def get_voice_snapshot(self) -> dict[str, Any]:
+        """Return latest voice state, transcript, and action snapshot."""
+        with self._lock:
+            return {
+                "state": self._last_voice_state.value,
+                "detail": self._last_voice_detail,
+                "last_transcript": (
+                    dict(self._last_voice_transcript)
+                    if self._last_voice_transcript is not None
+                    else None
+                ),
+                "last_action": (
+                    dict(self._last_voice_action)
+                    if self._last_voice_action is not None
+                    else None
+                ),
+            }
 
     def has_telemetry_subscribers(self) -> bool:
         """O(1) zero-client check; VisionWorker skips serialization when False."""
@@ -502,8 +573,67 @@ class TelemetryHub:
         for sub in targets:
             self._enqueue_on_loop(sub.loop, sub.telemetry_queue, serialized)
 
-    def publish_event(self, event: DomainEvent) -> None:
+    def publish_voice_event(self, event: VoiceDomainEvent) -> None:
+        """Store latest voice state/transcript/action and broadcast to subscribed WS clients."""
+        if isinstance(event, VoiceStateEvent):
+            with self._lock:
+                self._last_voice_state = event.current_state
+                self._last_voice_detail = event.detail
+            self.broadcast_control(
+                "voice/state",
+                {
+                    "previous_state": event.previous_state.value,
+                    "current_state": event.current_state.value,
+                    "detail": event.detail,
+                },
+                ts_ms=event.timestamp_ms,
+                channel_filter="event/gesture",
+            )
+            return
+
+        if isinstance(event, VoiceTranscriptEvent):
+            payload = {
+                "text": event.text,
+                "language": event.language,
+                "confidence": round(float(event.confidence), 3),
+                "latency_ms": round(float(event.latency_ms), 1),
+                "timestamp_ms": int(event.timestamp_ms),
+            }
+            with self._lock:
+                self._last_voice_transcript = dict(payload)
+            self.broadcast_control(
+                "voice/transcript",
+                payload,
+                ts_ms=event.timestamp_ms,
+                channel_filter="event/gesture",
+            )
+            return
+
+        if isinstance(event, VoiceActionEvent):
+            payload = {
+                "transcript": event.transcript,
+                "tool_name": event.tool_name,
+                "risk": event.risk.value,
+                "status": event.status,
+                "summary": event.summary,
+                "detail": event.detail,
+                "timestamp_ms": int(event.timestamp_ms),
+            }
+            with self._lock:
+                self._last_voice_action = dict(payload)
+            self.broadcast_control(
+                "voice/action",
+                payload,
+                ts_ms=event.timestamp_ms,
+                channel_filter="event/gesture",
+            )
+
+    def publish_event(self, event: DomainEvent | VoiceDomainEvent) -> None:
         """Publish discrete domain events onto control queues without duplicating gestures."""
+        if isinstance(event, (VoiceStateEvent, VoiceTranscriptEvent, VoiceActionEvent)):
+            self.publish_voice_event(event)
+            return
+
         if isinstance(event, VolumeDeltaEvent):
             return
 
@@ -717,6 +847,7 @@ class TelemetryHub:
             "extension_capabilities": list(extension_capabilities),
             "audio": _serialize_audio_state(audio_state),
             "config": _serialize_app_config(config),
+            "voice": self.get_voice_snapshot(),
         }
         self.broadcast_control("state/snapshot", payload, channel_filter="state/snapshot")
 

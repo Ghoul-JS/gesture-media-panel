@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import socket
 import threading
 import time
@@ -23,6 +24,7 @@ from pydantic import ValidationError
 
 from gesture_media_panel import __version__
 from gesture_media_panel.adapters.persistence.json_config_repository import app_config_to_dict
+from gesture_media_panel.adapters.voice import list_input_devices
 from gesture_media_panel.adapters.web.extension_bridge import WebSocketExtensionBridge
 from gesture_media_panel.adapters.web.origin_guard import build_allowed_origins, is_origin_allowed
 from gesture_media_panel.adapters.web.protocol import (
@@ -143,6 +145,74 @@ def _safe_now_playing(provider: NowPlayingProvider | None) -> NowPlayingTrack | 
         return None
 
 
+def _public_config_dict(config: AppConfig) -> dict[str, Any]:
+    """Serialize AppConfig for HTTP/WS responses while masking secret API keys."""
+    data = app_config_to_dict(config)
+    voice = data.get("voice")
+    if isinstance(voice, dict):
+        voice["groq_api_key"] = ""
+        voice["groq_api_key_set"] = bool(config.voice.groq_api_key)
+    return data
+
+
+def _default_voice_status(cfg: AppConfig) -> dict[str, Any]:
+    vcfg = cfg.voice
+    return {
+        "enabled": False,
+        "state": "OFF",
+        "stt_available": False,
+        "mic_available": False,
+        "ptt_hotkey": vcfg.ptt_hotkey,
+        "language": vcfg.language,
+        "whisper_model": vcfg.whisper_model,
+        "stt_provider": vcfg.stt_provider,
+        "groq_api_key_set": bool(
+            vcfg.groq_api_key or os.environ.get("GROQ_API_KEY", "").strip()
+        ),
+        "input_device": vcfg.input_device,
+        "ducking_enabled": bool(vcfg.ducking_enabled),
+        "wake_word_enabled": bool(vcfg.wake_word_enabled),
+        "wake_word": vcfg.wake_word,
+        "wake_word_available": False,
+        "llm_available": False,
+        "llm_provider": vcfg.llm_provider,
+        "os_actions_available": False,
+        "last_transcript": None,
+        "last_action": None,
+        "pending_confirmation": None,
+    }
+
+
+def _voice_action_to_dict(event: Any) -> dict[str, Any] | None:
+    if event is None:
+        return None
+    if isinstance(event, dict):
+        return dict(event)
+    risk_val = getattr(event, "risk", None)
+    if hasattr(risk_val, "value"):
+        risk_val = risk_val.value
+    return {
+        "transcript": str(getattr(event, "transcript", "")),
+        "tool_name": str(getattr(event, "tool_name", "none")),
+        "risk": str(risk_val) if risk_val is not None else "SAFE",
+        "status": str(getattr(event, "status", "")),
+        "summary": str(getattr(event, "summary", "")),
+        "timestamp_ms": int(getattr(event, "timestamp_ms", 0)),
+        "detail": str(getattr(event, "detail", "")),
+    }
+
+
+def _check_rest_origin(request: Request, ctx: WebServerContext) -> JSONResponse | None:
+    """Reject cross-origin browser requests on mutating REST routes (anti-CSWSH/CSRF)."""
+    origin = request.headers.get("origin")
+    if origin is not None and not is_origin_allowed(
+        origin, ctx.active_port, ctx.config.allowed_extension_origins
+    ):
+        logger.warning("Rejected REST request from unauthorized Origin=%r", origin)
+        return JSONResponse(status_code=403, content={"detail": "Forbidden Origin"})
+    return None
+
+
 class WebServerContext:
     """Shared application state wired into FastAPI route handlers."""
 
@@ -154,6 +224,7 @@ class WebServerContext:
         vision_orchestrator: Any,
         audio_controller: AudioController,
         command_dispatcher: Any,
+        voice_orchestrator: Any | None = None,
         now_playing_provider: NowPlayingProvider | None = None,
         extension_registry: ExtensionRegistry | None = None,
         extension_bridge: WebSocketExtensionBridge | None = None,
@@ -169,6 +240,7 @@ class WebServerContext:
         self.vision_orchestrator = vision_orchestrator
         self.audio_controller = audio_controller
         self.command_dispatcher = command_dispatcher
+        self.voice_orchestrator = voice_orchestrator
         self.now_playing_provider = now_playing_provider
         self.extension_registry = extension_registry or ExtensionRegistry()
         self.extension_bridge = extension_bridge or WebSocketExtensionBridge()
@@ -201,6 +273,11 @@ class WebServerContext:
     def is_camera_enabled(self) -> bool:
         return bool(getattr(self.vision_orchestrator, "camera_enabled", True))
 
+    def get_voice_status(self) -> dict[str, Any]:
+        if self.voice_orchestrator is not None:
+            return dict(self.voice_orchestrator.get_status())
+        return _default_voice_status(self.config)
+
     def build_snapshot_payload(self) -> dict[str, Any]:
         cfg = self.config
         audio_state = _safe_audio_state(self.audio_controller, cfg.volume.target_app)
@@ -213,7 +290,12 @@ class WebServerContext:
             "extension_connected": self.extension_registry.is_connected,
             "extension_capabilities": list(self.extension_registry.capabilities),
             "audio": _audio_state_to_dict(audio_state),
-            "config": app_config_to_dict(cfg),
+            "config": _public_config_dict(cfg),
+            "voice": (
+                self.get_voice_status()
+                if self.voice_orchestrator is not None
+                else self.telemetry_hub.get_voice_snapshot()
+            ),
         }
 
     def broadcast_snapshot(self) -> None:
@@ -243,6 +325,11 @@ class WebServerContext:
         update_dispatcher = getattr(self.command_dispatcher, "update_config", None)
         if callable(update_dispatcher):
             update_dispatcher(new_config)
+
+        if self.voice_orchestrator is not None:
+            update_voice = getattr(self.voice_orchestrator, "update_config", None)
+            if callable(update_voice):
+                update_voice(new_config)
 
         if (
             prev_config.volume.target_app != new_config.volume.target_app
@@ -281,6 +368,11 @@ class WebServerContext:
         update_dispatcher = getattr(self.command_dispatcher, "update_config", None)
         if callable(update_dispatcher):
             update_dispatcher(defaults)
+
+        if self.voice_orchestrator is not None:
+            update_voice = getattr(self.voice_orchestrator, "update_config", None)
+            if callable(update_voice):
+                update_voice(defaults)
 
         select_fn = getattr(self.command_dispatcher, "select_audio_target", None)
         if callable(select_fn):
@@ -422,6 +514,7 @@ def create_web_app(
     vision_orchestrator: Any,
     audio_controller: AudioController,
     command_dispatcher: Any,
+    voice_orchestrator: Any | None = None,
     now_playing_provider: NowPlayingProvider | None = None,
     extension_registry: ExtensionRegistry | None = None,
     extension_bridge: WebSocketExtensionBridge | None = None,
@@ -440,6 +533,7 @@ def create_web_app(
         vision_orchestrator=vision_orchestrator,
         audio_controller=audio_controller,
         command_dispatcher=command_dispatcher,
+        voice_orchestrator=voice_orchestrator,
         now_playing_provider=now_playing_provider,
         extension_registry=extension_registry,
         extension_bridge=extension_bridge,
@@ -495,7 +589,7 @@ def create_web_app(
         smtc_available = bool(
             ctx.now_playing_provider is not None and ctx.now_playing_provider.is_available
         )
-        return {
+        payload: dict[str, Any] = {
             "health": ctx.current_health().value,
             "fsm_state": ctx.current_fsm_state().value,
             "camera_enabled": ctx.is_camera_enabled(),
@@ -509,10 +603,108 @@ def create_web_app(
             "mjpeg_subscribers": ctx.telemetry_hub.mjpeg_subscribers,
             "version": ctx.app_version,
         }
+        if ctx.voice_orchestrator is not None:
+            payload["voice"] = ctx.voice_orchestrator.get_status()
+        return payload
+
+    @app.get("/api/voice/status")
+    async def get_voice_status() -> dict[str, Any]:
+        return ctx.get_voice_status()
+
+    @app.get("/api/voice/devices")
+    async def get_voice_devices() -> dict[str, Any]:
+        return {"devices": list_input_devices()}
+
+    @app.post("/api/voice/listen")
+    async def post_voice_listen(request: Request) -> JSONResponse:
+        denied = _check_rest_origin(request, ctx)
+        if denied is not None:
+            return denied
+        if ctx.voice_orchestrator is None:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Voice assistant is not available."},
+            )
+        started = bool(ctx.voice_orchestrator.trigger_listen_async(source="web_ui"))
+        return JSONResponse(
+            status_code=200,
+            content={
+                "started": started,
+                "status": ctx.voice_orchestrator.get_status(),
+            },
+        )
+
+    @app.post("/api/voice/command")
+    async def post_voice_command(request: Request) -> JSONResponse:
+        denied = _check_rest_origin(request, ctx)
+        if denied is not None:
+            return denied
+        if ctx.voice_orchestrator is None:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Voice assistant is not available."},
+            )
+        try:
+            raw_body = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(status_code=422, content={"detail": f"Invalid JSON body: {exc}"})
+
+        if not isinstance(raw_body, dict) or not isinstance(raw_body.get("text"), str):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "Field 'text' must be a non-empty string."},
+            )
+        raw_text = raw_body["text"]
+        cleaned_text = raw_text.strip()
+        if not cleaned_text or len(raw_text) > 300:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "Field 'text' must be between 1 and 300 characters."},
+            )
+
+        event = ctx.voice_orchestrator.trigger_text_command(cleaned_text)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "action": _voice_action_to_dict(event),
+                "status": ctx.voice_orchestrator.get_status(),
+            },
+        )
+
+    @app.post("/api/voice/confirm")
+    async def post_voice_confirm(request: Request) -> JSONResponse:
+        denied = _check_rest_origin(request, ctx)
+        if denied is not None:
+            return denied
+        if ctx.voice_orchestrator is None:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Voice assistant is not available."},
+            )
+        try:
+            raw_body = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(status_code=422, content={"detail": f"Invalid JSON body: {exc}"})
+
+        decision = raw_body.get("decision") if isinstance(raw_body, dict) else None
+        if decision not in ("confirm", "cancel"):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "Field 'decision' must be 'confirm' or 'cancel'."},
+            )
+
+        event = ctx.voice_orchestrator.resolve_pending_confirmation(decision)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "action": _voice_action_to_dict(event),
+                "status": ctx.voice_orchestrator.get_status(),
+            },
+        )
 
     @app.get("/api/config")
     async def get_config() -> dict[str, Any]:
-        return app_config_to_dict(ctx.config)
+        return _public_config_dict(ctx.config)
 
     @app.put("/api/config")
     async def put_config(request: Request) -> JSONResponse:
@@ -530,12 +722,12 @@ def create_web_app(
             return JSONResponse(status_code=422, content={"detail": str(exc)})
 
         saved = ctx.apply_and_persist_config(updated)
-        return JSONResponse(status_code=200, content=app_config_to_dict(saved))
+        return JSONResponse(status_code=200, content=_public_config_dict(saved))
 
     @app.post("/api/config/reset")
     async def post_config_reset() -> dict[str, Any]:
         defaults = ctx.reset_config()
-        return app_config_to_dict(defaults)
+        return _public_config_dict(defaults)
 
     @app.get("/api/audio/sessions")
     async def get_audio_sessions() -> dict[str, Any]:
