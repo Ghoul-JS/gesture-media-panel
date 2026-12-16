@@ -72,6 +72,8 @@ def _run(argv: Sequence[str] | None = None) -> int:
         getattr(sys, "frozen", False)
         and "--bubble" not in raw_argv
         and "--headless" not in raw_argv
+        and "-h" not in raw_argv
+        and "--help" not in raw_argv
     ):
         raw_argv = ["--bubble", *raw_argv]
 

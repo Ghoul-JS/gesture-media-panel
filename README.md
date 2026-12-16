@@ -1,8 +1,36 @@
-# Gesture Media Panel
+# Gesture Media Panel (Numbana)
 
-Controlador multimedia y de volumen por gestos manuales para **Windows 10/11 (x64)** — **100% local, liviano, sin Electron y orientado a privacidad**.
+Controlador multimedia, de volumen y asistente de voz/gestos para **Windows 10/11 (x64)** — **100% local, liviano, sin Electron y orientado a privacidad**.
 
-Permite controlar YouTube (Chrome/Edge), Spotify y el volumen maestro o por aplicación en segundo plano sin quitar foco de tus ventanas, usando tu webcam local, **MediaPipe Tasks (`HandLandmarker`)**, **WASAPI (`pycaw`)**, **Win32 `SendInput`**, un **System Tray** reactivo y un **Panel Web de calibración bajo demanda** en `http://127.0.0.1:8765`.
+Permite controlar YouTube (Chrome/Edge/Opera), Spotify y el volumen maestro o por aplicación en segundo plano sin quitar foco de tus ventanas, usando tu webcam local, **MediaPipe Tasks (`HandLandmarker`)**, **WASAPI (`pycaw`)**, **Win32 `SendInput`**, la burbuja flotante **Numbana (PySide6)**, un **System Tray** reactivo y un **Panel Web de calibración y configuración** en `http://127.0.0.1:8765`.
+
+---
+
+## Instalación
+
+### 1. Instalación fácil en 1 clic (Windows — Recomendado)
+
+Descargá el instalador oficial **`NumbanaSetup.exe`** desde la última release:
+
+👉 **[Descargar última versión (Releases)](https://github.com/Ghoul-JS/gesture-media-panel/releases/latest)**
+
+- Ejecutá **`NumbanaSetup-<versión>.exe`**: **no requiere instalar Python ni permisos de Administrador** (instalación por usuario en `%LOCALAPPDATA%\Programs\Numbana`, con acceso directo en Escritorio, Menú Inicio y arranque automático opcional).
+- También encontrás la versión portátil **`Numbana-<versión>-windows-portable.zip`** lista para descomprimir y ejecutar `Numbana.exe`.
+- **Nota sobre Windows SmartScreen**: al ser un binario open-source sin certificado comercial de firma de código, Windows puede mostrar *"Windows protegió su PC"*. Hacé clic en **"Más información"** → **"Ejecutar de todas formas"**.
+- **Claves opcionales gratuitas (Groq / Spotify)**: Numbana funciona de inmediato de forma local; si querés voz conversacional ultrarrápida y búsqueda/reproducción directa en Spotify, abrí **Settings → Voz** (`http://127.0.0.1:8765`) y agregá tu **Groq API Key** gratuita y/o tus credenciales de **Spotify**.
+
+### 2. Instalación desde código fuente (para desarrolladores)
+
+Requiere **Windows 10/11 (64-bit)** y **Python `3.10`, `3.11` o `3.12` (64-bit)**:
+
+```powershell
+py -3.11 -m venv .venv
+.venv\Scripts\python.exe -m pip install --upgrade pip
+.venv\Scripts\python.exe -m pip install -e ".[smtc,voice,desktop]"
+.\scripts\install_windows_launcher.ps1
+```
+
+> Agregá `-AutoStart` al último comando si querés que Numbana inicie con Windows (o `-Uninstall` para quitar accesos directos y el comando `numbana`).
 
 ---
 

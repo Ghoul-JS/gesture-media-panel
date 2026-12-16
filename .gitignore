@@ -21,6 +21,7 @@ htmlcov/
 build/
 dist/
 *.egg-info/
+packaging/numbana.ico
 
 # Local runtime config / temporary files / backups
 config.json

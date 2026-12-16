@@ -6,7 +6,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import (
+    collect_data_files,
+    collect_dynamic_libs,
+    collect_submodules,
+)
 
 SPEC_DIR = Path(SPECPATH).resolve()
 PROJECT_ROOT = SPEC_DIR.parent
@@ -15,11 +19,10 @@ ENTRYPOINT = SRC_DIR / "gesture_media_panel" / "__main__.py"
 STATIC_DIR = SRC_DIR / "gesture_media_panel" / "adapters" / "web" / "static"
 
 _local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
-_candidate_icons = [
-    SPEC_DIR / "numbana.ico",
-    Path(_local_appdata) / "Numbana" / "numbana.ico" if _local_appdata else Path(),
-]
-ICON_PATH: Path | None = next((p for p in _candidate_icons if p and p.is_file()), None)
+_candidate_icons: list[Path] = [SPEC_DIR / "numbana.ico"]
+if _local_appdata:
+    _candidate_icons.append(Path(_local_appdata) / "Numbana" / "numbana.ico")
+ICON_PATH: Path | None = next((p for p in _candidate_icons if p.is_file()), None)
 
 datas: list[tuple[str, str]] = [
     (str(STATIC_DIR), "gesture_media_panel/adapters/web/static"),
@@ -27,9 +30,34 @@ datas: list[tuple[str, str]] = [
 if ICON_PATH is not None:
     datas.append((str(ICON_PATH), "assets"))
 
-for pkg in ("mediapipe", "openwakeword", "faster_whisper"):
+for pkg in (
+    "mediapipe",
+    "openwakeword",
+    "faster_whisper",
+    "onnxruntime",
+    "_sounddevice_data",
+    "certifi",
+    "tokenizers",
+    "huggingface_hub",
+    "edge_tts",
+):
     try:
         datas += collect_data_files(pkg)
+    except Exception:
+        pass
+
+binaries: list[tuple[str, str]] = []
+for pkg in (
+    "_sounddevice_data",
+    "mediapipe",
+    "cv2",
+    "ctranslate2",
+    "onnxruntime",
+    "av",
+    "tokenizers",
+):
+    try:
+        binaries += collect_dynamic_libs(pkg)
     except Exception:
         pass
 
@@ -37,6 +65,8 @@ hiddenimports: list[str] = [
     # Internal frozen worker entrypoints
     "gesture_media_panel.adapters.voice.stt_worker",
     "gesture_media_panel.adapters.voice.wakeword_worker",
+    "gesture_media_panel.adapters.desktop.numbana_bubble",
+    "gesture_media_panel.adapters.desktop.icon_gen",
     # Web server & API
     "uvicorn",
     "uvicorn.logging",
@@ -53,34 +83,60 @@ hiddenimports: list[str] = [
     "fastapi",
     "starlette",
     "pydantic",
+    "websockets",
     # Vision & desktop
     "mediapipe",
     "cv2",
     "PIL",
+    "PIL.Image",
+    "PIL.ImageDraw",
+    "PIL.ImageFilter",
     "pystray",
+    "pystray._win32",
+    "pystray._util.win32",
     "PySide6",
     "PySide6.QtCore",
     "PySide6.QtGui",
     "PySide6.QtWidgets",
-    # Windows audio & SMTC
+    # Windows audio, OS & SMTC
+    "psutil",
     "pycaw",
     "pycaw.pycaw",
     "comtypes",
+    "comtypes.stream",
     "winrt",
     "winrt.windows.foundation",
     "winrt.windows.foundation.collections",
     "winrt.windows.media.control",
-    # Voice pipeline (TTS / STT / Wake-word)
+    # Voice pipeline & HTTPS (TTS / STT / Wake-word / SSL certs)
     "edge_tts",
+    "aiohttp",
+    "certifi",
     "av",
     "sounddevice",
+    "_sounddevice_data",
     "faster_whisper",
     "ctranslate2",
     "onnxruntime",
+    "tokenizers",
+    "huggingface_hub",
     "openwakeword",
 ]
 
-for pkg in ("uvicorn", "pycaw", "winrt", "edge_tts", "openwakeword"):
+for pkg in (
+    "uvicorn",
+    "websockets",
+    "pycaw",
+    "comtypes",
+    "pystray",
+    "winrt",
+    "edge_tts",
+    "aiohttp",
+    "openwakeword",
+    "faster_whisper",
+    "onnxruntime",
+    "mediapipe.tasks",
+):
     try:
         hiddenimports += collect_submodules(pkg)
     except Exception:
@@ -91,7 +147,7 @@ hiddenimports = sorted(set(hiddenimports))
 a = Analysis(
     [str(ENTRYPOINT)],
     pathex=[str(SRC_DIR)],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
