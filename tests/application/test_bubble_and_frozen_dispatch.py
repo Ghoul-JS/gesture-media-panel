@@ -519,3 +519,119 @@ def test_ensure_stdio_streams_falls_back_to_home_dot_numbana_when_localappdata_m
         stream = sys.stderr
         if stream is not None and not stream.closed:
             stream.close()
+
+
+def test_build_arg_parser_supports_self_check_profiles() -> None:
+    parser = build_arg_parser()
+    assert parser.parse_args([]).self_check is None
+    assert parser.parse_args(["--self-check"]).self_check == "core"
+    for profile in ("core", "bubble", "stt", "wakeword"):
+        assert parser.parse_args([f"--self-check={profile}"]).self_check == profile
+        assert parser.parse_args(["--self-check", profile]).self_check == profile
+
+
+def test_frozen_entrypoint_dispatches_self_check_without_prepending_bubble(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gesture_media_panel.main as app_main
+
+    captured_profiles: list[str] = []
+
+    def _forbidden_build(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("build_application_runtime must not be called during --self-check")
+
+    def _fake_self_check(profile: str = "core") -> int:
+        captured_profiles.append(profile)
+        return 0
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(app_main, "build_application_runtime", _forbidden_build)
+    monkeypatch.setattr(app_main, "run_self_check", _fake_self_check)
+
+    assert pkg_main._run(["--self-check"]) == 0
+    assert pkg_main._run(["--self-check=core"]) == 0
+    assert pkg_main._run(["--self-check=bubble"]) == 0
+    assert pkg_main._run(["--self-check=stt"]) == 0
+    assert pkg_main._run(["--self-check=wakeword"]) == 0
+    assert pkg_main._run(["--self-check", "stt"]) == 0
+    assert captured_profiles == ["core", "core", "bubble", "stt", "wakeword", "stt"]
+
+
+def test_run_self_check_profiles_are_isolated_and_validate_imports_and_assets(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import types
+
+    import gesture_media_panel.main as app_main
+
+    # Native DLL isolation invariant: core never imports PySide6 / ctranslate2 / onnxruntime
+    core_mods = set(app_main.SELF_CHECK_PROFILES["core"])
+    assert {"PySide6", "ctranslate2", "faster_whisper", "onnxruntime", "openwakeword"}.isdisjoint(
+        core_mods
+    )
+    assert "mediapipe" not in set(app_main.SELF_CHECK_PROFILES["bubble"])
+    assert "mediapipe" not in set(app_main.SELF_CHECK_PROFILES["stt"])
+    assert "mediapipe" not in set(app_main.SELF_CHECK_PROFILES["wakeword"])
+
+    static_dir = tmp_path / "static"
+    static_dir.mkdir()
+    for asset in app_main.SELF_CHECK_REQUIRED_STATIC_ASSETS:
+        (static_dir / asset).write_text("ok", encoding="utf-8")
+
+    imported: list[str] = []
+
+    def _fake_import(name: str) -> Any:
+        imported.append(name)
+        mod = types.ModuleType(name)
+        if name == "gesture_media_panel.adapters.vision.mediapipe_tracker":
+            mod.MediaPipeHandTracker = object  # type: ignore[attr-defined]
+        return mod
+
+    for profile in ("core", "bubble", "stt", "wakeword"):
+        imported.clear()
+        code = app_main.run_self_check(profile, import_fn=_fake_import, static_dir=static_dir)
+        assert code == 0
+        assert imported == list(app_main.SELF_CHECK_PROFILES[profile])
+        out = capsys.readouterr().out
+        assert f"self-check[{profile}] OK" in out
+
+
+def test_run_self_check_returns_nonzero_on_missing_module_or_static_asset(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import types
+
+    import gesture_media_panel.main as app_main
+
+    def _failing_import(name: str) -> Any:
+        if name == "mediapipe":
+            raise ModuleNotFoundError("No module named 'unittest'", name="unittest")
+        return types.ModuleType(name)
+
+    rc = app_main.run_self_check("core", import_fn=_failing_import, static_dir=tmp_path)
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "No module named 'unittest'" in err
+    assert "mediapipe" in err
+
+    # Missing static asset fails core self-check
+    empty_static = tmp_path / "empty_static"
+    empty_static.mkdir()
+
+    def _ok_import(name: str) -> Any:
+        mod = types.ModuleType(name)
+        if name == "gesture_media_panel.adapters.vision.mediapipe_tracker":
+            mod.MediaPipeHandTracker = object  # type: ignore[attr-defined]
+        return mod
+
+    rc_missing = app_main.run_self_check("core", import_fn=_ok_import, static_dir=empty_static)
+    assert rc_missing == 1
+    err_missing = capsys.readouterr().err
+    assert "missing static asset" in err_missing
+
+    # Unknown profile fails cleanly
+    rc_unknown = app_main.run_self_check("invalid-profile", import_fn=_ok_import)
+    assert rc_unknown == 1
+    assert "unknown profile" in capsys.readouterr().err

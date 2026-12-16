@@ -62,6 +62,9 @@ for pkg in (
         pass
 
 hiddenimports: list[str] = [
+    # Stdlib modules required at runtime by transitive deps (pyparsing/matplotlib -> mediapipe, numpy.testing -> scipy/openwakeword)
+    "unittest",
+    "unittest.mock",
     # Internal frozen worker entrypoints & update checker
     "gesture_media_panel._version",
     "gesture_media_panel.adapters.updates.github_update_checker",
@@ -155,7 +158,9 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["tkinter", "unittest", "pytest"],
+    # Note: keep stdlib `unittest` bundled — `mediapipe` (via matplotlib->pyparsing)
+    # and `openwakeword` (via scipy->numpy.testing) import `unittest` at runtime.
+    excludes=["tkinter", "pytest"],
     noarchive=False,
 )
 

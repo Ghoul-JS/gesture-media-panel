@@ -48,6 +48,10 @@ def _dispatch_internal_worker(argv: Sequence[str]) -> int | None:
     return None
 
 
+def _has_self_check_flag(args: Sequence[str]) -> bool:
+    return any(arg == "--self-check" or arg.startswith("--self-check=") for arg in args)
+
+
 def _run(argv: Sequence[str] | None = None) -> int:
     _ensure_stdio_streams()
     raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
@@ -70,6 +74,7 @@ def _run(argv: Sequence[str] | None = None) -> int:
 
     if (
         getattr(sys, "frozen", False)
+        and not _has_self_check_flag(raw_argv)
         and "--bubble" not in raw_argv
         and "--headless" not in raw_argv
         and "-h" not in raw_argv
@@ -93,7 +98,15 @@ def main_bubble(argv: Sequence[str] | None = None) -> int:
     ensure_supported_python()
     from gesture_media_panel.main import main
 
-    bubble_argv = extra_args if "--bubble" in extra_args else ["--bubble", *extra_args]
+    if (
+        _has_self_check_flag(extra_args)
+        or "--bubble" in extra_args
+        or "-h" in extra_args
+        or "--help" in extra_args
+    ):
+        bubble_argv = extra_args
+    else:
+        bubble_argv = ["--bubble", *extra_args]
     result = main(bubble_argv)
     return int(result) if isinstance(result, int) else 0
 

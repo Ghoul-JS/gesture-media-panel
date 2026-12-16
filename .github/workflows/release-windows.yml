@@ -145,20 +145,34 @@ jobs:
           }
           Write-Host "Verified bundled static web assets in: $staticDir"
 
-          $proc = Start-Process -FilePath $exePath.Path -ArgumentList "--help" -PassThru
-          if (-not $proc.WaitForExit(60000)) {
-            $proc.Kill()
-            throw "Numbana.exe --help timed out after 60 seconds."
-          }
-          if ($proc.ExitCode -ne 0) {
-            $logPath = Join-Path $env:LOCALAPPDATA "Numbana\numbana.log"
-            if (Test-Path -LiteralPath $logPath) {
-              Write-Host "--- numbana.log ---"
-              Get-Content -LiteralPath $logPath -Tail 50
+          $smokeChecks = @(
+            "--help",
+            "--self-check=core",
+            "--self-check=bubble",
+            "--self-check=stt",
+            "--self-check=wakeword"
+          )
+          $logPath = Join-Path $env:LOCALAPPDATA "Numbana\numbana.log"
+          foreach ($arg in $smokeChecks) {
+            Write-Host "Running frozen smoke check: Numbana.exe $arg"
+            $proc = Start-Process -FilePath $exePath.Path -ArgumentList $arg -PassThru
+            if (-not $proc.WaitForExit(120000)) {
+              $proc.Kill()
+              if (Test-Path -LiteralPath $logPath) {
+                Write-Host "--- numbana.log ---"
+                Get-Content -LiteralPath $logPath -Tail 50
+              }
+              throw "Numbana.exe $arg timed out after 120 seconds."
             }
-            throw "Numbana.exe --help exited with code $($proc.ExitCode)."
+            if ($proc.ExitCode -ne 0) {
+              if (Test-Path -LiteralPath $logPath) {
+                Write-Host "--- numbana.log ---"
+                Get-Content -LiteralPath $logPath -Tail 50
+              }
+              throw "Numbana.exe $arg exited with code $($proc.ExitCode)."
+            }
+            Write-Host "Smoke test passed: Numbana.exe $arg exited with code 0."
           }
-          Write-Host "Smoke test passed: Numbana.exe --help exited with code 0."
 
       - name: Package portable Windows ZIP
         run: |

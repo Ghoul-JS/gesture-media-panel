@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib
 import logging
 import os
 import signal
@@ -680,6 +681,153 @@ def build_application_runtime(
     return runtime
 
 
+SELF_CHECK_PROFILES: dict[str, tuple[str, ...]] = {
+    "core": (
+        "cv2",
+        "mediapipe",
+        "mediapipe.tasks.python.vision",
+        "mediapipe.tasks.python.core.base_options",
+        "mediapipe.tasks.python.vision.core.vision_task_running_mode",
+        "mediapipe.tasks.python.vision.hand_landmarker",
+        "mediapipe.tasks.python.vision.core.image",
+        "gesture_media_panel.adapters.vision.mediapipe_tracker",
+        "gesture_media_panel.adapters.vision.opencv_camera",
+        "pycaw",
+        "pycaw.pycaw",
+        "comtypes",
+        "winrt.windows.media.control",
+        "sounddevice",
+        "fastapi",
+        "uvicorn",
+        "websockets",
+        "pystray",
+        "PIL.Image",
+        "certifi",
+        "edge_tts",
+        "aiohttp",
+        "psutil",
+        "gesture_media_panel.adapters.updates.github_update_checker",
+        "gesture_media_panel.adapters.voice.tts_engine",
+        "gesture_media_panel.adapters.voice.mic_capture",
+        "gesture_media_panel.adapters.web.server",
+    ),
+    "bubble": (
+        "PySide6",
+        "PySide6.QtCore",
+        "PySide6.QtGui",
+        "PySide6.QtWidgets",
+        "gesture_media_panel.adapters.desktop.numbana_bubble",
+        "gesture_media_panel.adapters.desktop.icon_gen",
+    ),
+    "stt": (
+        "ctranslate2",
+        "faster_whisper",
+        "tokenizers",
+        "huggingface_hub",
+        "av",
+        "gesture_media_panel.adapters.voice.stt_worker",
+    ),
+    "wakeword": (
+        "onnxruntime",
+        "openwakeword",
+        "openwakeword.model",
+        "sounddevice",
+        "gesture_media_panel.adapters.voice.wakeword_worker",
+    ),
+}
+
+SELF_CHECK_REQUIRED_STATIC_ASSETS: tuple[str, ...] = (
+    "index.html",
+    "app.js",
+    "styles.css",
+)
+
+
+def run_self_check(
+    profile: str = "core",
+    *,
+    import_fn: Callable[[str], Any] | None = None,
+    static_dir: Path | None = None,
+) -> int:
+    """Verify frozen/dev runtime imports for an isolated worker profile.
+
+    Each profile mirrors a real process boundary so mutually incompatible native DLLs
+    (MediaPipe/LiteRT vs PySide6 vs CTranslate2 vs ONNX Runtime) are never loaded
+    into the same process.
+    """
+    normalized = profile.strip().lower()
+    modules = SELF_CHECK_PROFILES.get(normalized)
+    if modules is None:
+        valid = ", ".join(SELF_CHECK_PROFILES)
+        print(
+            f"self-check FAILED: unknown profile {profile!r} (expected one of: {valid})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+
+    importer = import_fn or importlib.import_module
+    loaded: dict[str, Any] = {}
+
+    if normalized == "core":
+        configure_mplconfigdir()
+
+    for mod_name in modules:
+        try:
+            loaded[mod_name] = importer(mod_name)
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"self-check[{normalized}] FAILED importing {mod_name}: "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+
+    if normalized == "core":
+        tracker_mod = loaded.get("gesture_media_panel.adapters.vision.mediapipe_tracker")
+        if tracker_mod is not None and not hasattr(tracker_mod, "MediaPipeHandTracker"):
+            print(
+                "self-check[core] FAILED: MediaPipeHandTracker missing from "
+                "gesture_media_panel.adapters.vision.mediapipe_tracker",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+
+        server_mod = loaded.get("gesture_media_panel.adapters.web.server")
+        resolved_static_dir = static_dir
+        if resolved_static_dir is None:
+            default_from_server = getattr(server_mod, "_DEFAULT_STATIC_DIR", None)
+            if isinstance(default_from_server, Path):
+                resolved_static_dir = default_from_server
+            else:
+                resolved_static_dir = (
+                    Path(__file__).resolve().parent / "adapters" / "web" / "static"
+                )
+
+        if not resolved_static_dir.is_dir():
+            print(
+                f"self-check[core] FAILED: static directory not found: {resolved_static_dir}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+
+        for asset in SELF_CHECK_REQUIRED_STATIC_ASSETS:
+            asset_path = resolved_static_dir / asset
+            if not asset_path.is_file():
+                print(
+                    f"self-check[core] FAILED: missing static asset: {asset_path}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 1
+
+    print(f"self-check[{normalized}] OK ({len(modules)} modules verified)", flush=True)
+    return 0
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gesture-media-panel",
@@ -717,6 +865,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         help="Logging verbosity (default: INFO).",
     )
+    parser.add_argument(
+        "--self-check",
+        nargs="?",
+        const="core",
+        default=None,
+        choices=tuple(SELF_CHECK_PROFILES),
+        help=(
+            "Verify runtime module imports (and bundled web assets for 'core') "
+            "for an isolated worker profile and exit 0 on success or 1 on failure."
+        ),
+    )
     return parser
 
 
@@ -741,6 +900,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ensure_stdio_streams()
     ensure_supported_python()
     args = build_arg_parser().parse_args(argv)
+    if args.self_check is not None:
+        return run_self_check(args.self_check)
     _configure_logging(args.log_level)
 
     runtime = build_application_runtime(

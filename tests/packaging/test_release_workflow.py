@@ -76,6 +76,18 @@ def test_release_windows_workflow_structure_and_guards() -> None:
         "pyinstaller --noconfirm --clean packaging/numbana.spec"
     ), "CI must stamp APP_VERSION into _version.py BEFORE invoking PyInstaller"
     assert "--help" in all_run
+    for self_check_arg in (
+        "--self-check=core",
+        "--self-check=bubble",
+        "--self-check=stt",
+        "--self-check=wakeword",
+    ):
+        assert self_check_arg in all_run, (
+            f"CI smoke test must execute {self_check_arg} on frozen Numbana.exe"
+        )
+        assert all_run.index("pyinstaller --noconfirm --clean packaging/numbana.spec") < (
+            all_run.index(self_check_arg)
+        )
     assert "Compress-Archive" in all_run
     assert "/DMyAppVersion=" in all_run
     assert "packaging\\installer.iss" in all_run
@@ -110,10 +122,33 @@ def test_numbana_spec_and_installer_iss_agree_on_paths_and_packaging_collects() 
     iss_text = ISS_PATH.read_text(encoding="utf-8")
 
     # numbana.spec must be valid Python syntax
-    ast.parse(spec_text, filename=str(SPEC_PATH))
+    spec_tree = ast.parse(spec_text, filename=str(SPEC_PATH))
+
+    # Verify Analysis(..., excludes=[...]) does NOT exclude `unittest`
+    analysis_calls = [
+        node
+        for node in ast.walk(spec_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "Analysis"
+    ]
+    assert analysis_calls, "Expected Analysis(...) call in packaging/numbana.spec"
+    excludes_kw = next(
+        (kw for kw in analysis_calls[0].keywords if kw.arg == "excludes"),
+        None,
+    )
+    assert excludes_kw is not None, "Expected excludes=[...] keyword in Analysis(...)"
+    excluded_modules = ast.literal_eval(excludes_kw.value)
+    assert isinstance(excluded_modules, list)
+    assert "unittest" not in excluded_modules, (
+        "`unittest` must NOT be excluded from numbana.spec: mediapipe "
+        "(matplotlib->pyparsing) and openwakeword (scipy->numpy.testing) import it at runtime."
+    )
 
     # Critical datas, binaries, and hiddenimports in numbana.spec
     for token in (
+        '"unittest"',
+        '"unittest.mock"',
         "gesture_media_panel/adapters/web/static",
         "numbana.ico",
         "collect_data_files",
