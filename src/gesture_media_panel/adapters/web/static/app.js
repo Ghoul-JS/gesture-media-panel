@@ -269,6 +269,7 @@
   // DOM References
   const els = {
     brandDot: document.getElementById("brandDot"),
+    appVersionChip: document.getElementById("appVersionChip"),
     healthBadge: document.getElementById("healthBadge"),
     wsBadge: document.getElementById("wsBadge"),
     previewToggle: document.getElementById("previewToggle"),
@@ -279,6 +280,13 @@
     alertCode: document.getElementById("alertCode"),
     alertMessage: document.getElementById("alertMessage"),
     alertCloseBtn: document.getElementById("alertCloseBtn"),
+    updateBanner: document.getElementById("updateBanner"),
+    updateBannerMessage: document.getElementById("updateBannerMessage"),
+    updateDownloadLink: document.getElementById("updateDownloadLink"),
+    updateBannerCloseBtn: document.getElementById("updateBannerCloseBtn"),
+    generalAppVersion: document.getElementById("generalAppVersion"),
+    updateCheckStatus: document.getElementById("updateCheckStatus"),
+    checkUpdatesBtn: document.getElementById("checkUpdatesBtn"),
 
     fsmBadge: document.getElementById("fsmBadge"),
     scrubBadge: document.getElementById("scrubBadge"),
@@ -409,6 +417,12 @@
     voiceDevices: [],
     voiceClearGroqKeyPending: false,
     voiceClearSpotifyKeyPending: false,
+    update: {
+      dismissed: false,
+      checking: false,
+      retryScheduled: false,
+      data: null,
+    },
     voice: {
       enabled: false,
       state: "OFF",
@@ -1616,6 +1630,126 @@
     }
   }
 
+  function isTrustedReleaseUrl(url) {
+    if (typeof url !== "string") return false;
+    const cleaned = url.trim();
+    return (
+      cleaned.startsWith("https://github.com/") ||
+      cleaned.startsWith("https://objects.githubusercontent.com/")
+    );
+  }
+
+  function formatVersionTag(rawVersion) {
+    if (typeof rawVersion !== "string" || !rawVersion.trim()) return "v1.0.0";
+    const cleaned = rawVersion.trim().replace(/^[vV]/, "");
+    return `v${cleaned}`;
+  }
+
+  function renderUpdateStatus(data) {
+    if (!data || typeof data !== "object") return;
+    state.update.data = data;
+
+    const currentTag = formatVersionTag(data.current_version);
+    if (els.appVersionChip) {
+      els.appVersionChip.textContent = currentTag;
+    }
+    if (els.generalAppVersion) {
+      els.generalAppVersion.textContent = currentTag;
+    }
+
+    const latestTag = data.latest_version ? formatVersionTag(data.latest_version) : "";
+    const downloadUrl = isTrustedReleaseUrl(data.installer_download_url)
+      ? data.installer_download_url.trim()
+      : isTrustedReleaseUrl(data.release_url)
+        ? data.release_url.trim()
+        : "";
+
+    if (els.updateCheckStatus) {
+      els.updateCheckStatus.classList.remove("is-ok", "is-update", "is-error");
+      if (data.update_available && latestTag) {
+        els.updateCheckStatus.textContent = `Nueva versión ${latestTag} disponible`;
+        els.updateCheckStatus.classList.add("is-update");
+      } else if (data.status === "up_to_date") {
+        els.updateCheckStatus.textContent = `Estás al día (${currentTag})`;
+        els.updateCheckStatus.classList.add("is-ok");
+      } else if (data.status === "checking") {
+        els.updateCheckStatus.textContent = "Buscando actualizaciones…";
+      } else if (data.status === "error") {
+        els.updateCheckStatus.textContent =
+          data.error || "No se pudo comprobar si hay actualizaciones.";
+        els.updateCheckStatus.classList.add("is-error");
+      } else {
+        els.updateCheckStatus.textContent = `Versión instalada ${currentTag}`;
+      }
+    }
+
+    if (els.updateBanner) {
+      if (data.update_available && downloadUrl && !state.update.dismissed) {
+        if (els.updateBannerMessage) {
+          els.updateBannerMessage.textContent = `Hay una nueva versión de Numbana disponible (${latestTag}, actual ${currentTag})`;
+        }
+        if (els.updateDownloadLink) {
+          els.updateDownloadLink.href = downloadUrl;
+          els.updateDownloadLink.hidden = false;
+        }
+        els.updateBanner.hidden = false;
+      } else {
+        els.updateBanner.hidden = true;
+      }
+    }
+  }
+
+  async function refreshUpdateStatus() {
+    try {
+      const resp = await fetch("/api/updates/status");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      renderUpdateStatus(data);
+      if (
+        (data.status === "idle" || data.status === "checking") &&
+        !state.update.retryScheduled
+      ) {
+        state.update.retryScheduled = true;
+        window.setTimeout(() => {
+          refreshUpdateStatus();
+        }, 4000);
+      }
+    } catch {
+      // ignore transient offline error
+    }
+  }
+
+  async function checkUpdatesNow() {
+    if (state.update.checking) return;
+    state.update.checking = true;
+    state.update.dismissed = false;
+    if (els.checkUpdatesBtn) {
+      els.checkUpdatesBtn.disabled = true;
+      els.checkUpdatesBtn.textContent = "Buscando…";
+    }
+    if (els.updateCheckStatus) {
+      els.updateCheckStatus.classList.remove("is-ok", "is-update", "is-error");
+      els.updateCheckStatus.textContent = "Buscando actualizaciones…";
+    }
+    try {
+      const resp = await fetch("/api/updates/check", { method: "POST" });
+      const data = await resp.json();
+      renderUpdateStatus(data);
+    } catch {
+      if (els.updateCheckStatus) {
+        els.updateCheckStatus.classList.remove("is-ok", "is-update");
+        els.updateCheckStatus.classList.add("is-error");
+        els.updateCheckStatus.textContent = "No se pudo conectar con el servidor local.";
+      }
+    } finally {
+      state.update.checking = false;
+      if (els.checkUpdatesBtn) {
+        els.checkUpdatesBtn.disabled = false;
+        els.checkUpdatesBtn.textContent = "Buscar actualizaciones";
+      }
+    }
+  }
+
   function setConfigFeedback(text, kind) {
     els.configFeedback.textContent = text;
     els.configFeedback.className = `form-feedback ${kind || ""}`.trim();
@@ -1719,6 +1853,19 @@
     els.alertCloseBtn.addEventListener("click", () => {
       els.alertBanner.hidden = true;
     });
+
+    if (els.updateBannerCloseBtn) {
+      els.updateBannerCloseBtn.addEventListener("click", () => {
+        state.update.dismissed = true;
+        if (els.updateBanner) {
+          els.updateBanner.hidden = true;
+        }
+      });
+    }
+
+    if (els.checkUpdatesBtn) {
+      els.checkUpdatesBtn.addEventListener("click", checkUpdatesNow);
+    }
 
     els.previewToggle.addEventListener("change", () => {
       setPreviewEnabled(els.previewToggle.checked, true);
@@ -3302,5 +3449,6 @@
   refreshAudioSessions();
   refreshVoiceDevices();
   refreshVoiceStatus();
+  refreshUpdateStatus();
   connectWebSocket();
 })();

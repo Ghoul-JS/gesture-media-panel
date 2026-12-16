@@ -100,6 +100,7 @@ class ApplicationRuntime:
         tray_adapter: Any | None = None,
         now_playing_provider: Any | None = None,
         smtc_scrub_worker: Any | None = None,
+        update_checker: Any | None = None,
         config: Any | None = None,
         shutdown_event: threading.Event | None = None,
         now_playing_poll_interval_s: float = 2.0,
@@ -115,6 +116,7 @@ class ApplicationRuntime:
         self.tray_adapter = tray_adapter
         self.now_playing_provider = now_playing_provider
         self.smtc_scrub_worker = smtc_scrub_worker
+        self.update_checker = update_checker
         self.config = config
         self.shutdown_event = shutdown_event or threading.Event()
         self._now_playing_poll_interval_s = max(0.5, float(now_playing_poll_interval_s))
@@ -162,6 +164,7 @@ class ApplicationRuntime:
             if self.voice_orchestrator is not None:
                 self.voice_orchestrator.start()
             self._start_now_playing_poller()
+            self._start_update_check()
         except Exception:
             self.shutdown()
             raise
@@ -176,6 +179,21 @@ class ApplicationRuntime:
             daemon=True,
         )
         self._now_playing_thread.start()
+
+    def _start_update_check(self) -> None:
+        checker = self.update_checker
+        if checker is None:
+            return
+        start_bg = getattr(checker, "start_background_check", None)
+        if not callable(start_bg):
+            return
+        try:
+            start_bg(delay_s=3.0, stop_event=self.shutdown_event)
+        except TypeError:
+            with contextlib.suppress(Exception):
+                start_bg(delay_s=3.0)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Background update check skipped: %s", exc)
 
     def _now_playing_loop(self) -> None:
         last_track = None
@@ -412,8 +430,10 @@ def build_application_runtime(
     # 2. Configure MPLCONFIGDIR before MediaPipe imports matplotlib/font caches
     configure_mplconfigdir()
 
+    from gesture_media_panel import __version__
     from gesture_media_panel.adapters.persistence import JsonConfigRepository
     from gesture_media_panel.adapters.tray import PystrayAdapter
+    from gesture_media_panel.adapters.updates import GitHubUpdateChecker
     from gesture_media_panel.adapters.vision import (
         MediaPipeHandTracker,
         OpenCVFrameSource,
@@ -587,6 +607,7 @@ def build_application_runtime(
     command_dispatcher.set_voice_trigger(voice_orchestrator.trigger_listen_async)
 
     extension_registry = ExtensionRegistry()
+    update_checker = GitHubUpdateChecker(current_version=__version__)
     app = create_web_app(
         config_repository=config_repo,
         telemetry_hub=telemetry_hub,
@@ -596,6 +617,7 @@ def build_application_runtime(
         voice_orchestrator=voice_orchestrator,
         now_playing_provider=now_playing_provider,
         extension_registry=extension_registry,
+        update_checker=update_checker,
         initial_config=config,
         port=config.port,
         shutdown_event=shutdown_event,
@@ -650,6 +672,7 @@ def build_application_runtime(
         tray_adapter=tray_adapter,
         now_playing_provider=now_playing_provider,
         smtc_scrub_worker=smtc_scrub_worker,
+        update_checker=update_checker,
         config=config,
         shutdown_event=shutdown_event,
     )

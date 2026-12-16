@@ -62,7 +62,9 @@ for pkg in (
         pass
 
 hiddenimports: list[str] = [
-    # Internal frozen worker entrypoints
+    # Internal frozen worker entrypoints & update checker
+    "gesture_media_panel._version",
+    "gesture_media_panel.adapters.updates.github_update_checker",
     "gesture_media_panel.adapters.voice.stt_worker",
     "gesture_media_panel.adapters.voice.wakeword_worker",
     "gesture_media_panel.adapters.desktop.numbana_bubble",

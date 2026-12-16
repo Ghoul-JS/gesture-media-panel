@@ -70,7 +70,11 @@ def test_release_windows_workflow_structure_and_guards() -> None:
     assert "pytest tests" in all_run
     assert "ensure_numbana_ico" in all_run
     assert "packaging/numbana.ico" in all_run
+    assert "_version.py" in all_run
     assert "pyinstaller --noconfirm --clean packaging/numbana.spec" in all_run
+    assert all_run.index("_version.py") < all_run.index(
+        "pyinstaller --noconfirm --clean packaging/numbana.spec"
+    ), "CI must stamp APP_VERSION into _version.py BEFORE invoking PyInstaller"
     assert "--help" in all_run
     assert "Compress-Archive" in all_run
     assert "/DMyAppVersion=" in all_run
@@ -196,3 +200,13 @@ def test_frozen_entrypoint_help_exits_cleanly_without_launching_runtime(
 
     captured = capsys.readouterr()
     assert "--bubble" in captured.out
+
+
+def test_package_version_matches_pyproject_toml() -> None:
+    from gesture_media_panel import __version__
+
+    raw = (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    match = re.search(r'^version\s*=\s*"([^"]+)"', raw, flags=re.MULTILINE)
+    assert match is not None, "Expected version field in pyproject.toml"
+    assert match.group(1) == __version__
+    assert __version__ != "0.1.0"

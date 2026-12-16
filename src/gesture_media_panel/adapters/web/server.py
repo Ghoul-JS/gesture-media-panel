@@ -52,6 +52,7 @@ from gesture_media_panel.domain.models import (
     SystemHealthState,
     VolumeConfig,
 )
+from gesture_media_panel.domain.update_models import UpdateStatus
 from gesture_media_panel.ports.audio import AudioController
 from gesture_media_panel.ports.config import ConfigRepository
 from gesture_media_panel.ports.media import NowPlayingProvider
@@ -294,6 +295,7 @@ class WebServerContext:
         now_playing_provider: NowPlayingProvider | None = None,
         extension_registry: ExtensionRegistry | None = None,
         extension_bridge: WebSocketExtensionBridge | None = None,
+        update_checker: Any | None = None,
         initial_config: AppConfig | None = None,
         active_port: int | None = None,
         shutdown_event: threading.Event | None = None,
@@ -310,6 +312,7 @@ class WebServerContext:
         self.now_playing_provider = now_playing_provider
         self.extension_registry = extension_registry or ExtensionRegistry()
         self.extension_bridge = extension_bridge or WebSocketExtensionBridge()
+        self.update_checker = update_checker
         self.shutdown_event = shutdown_event or threading.Event()
         self.on_config_changed = on_config_changed
         self.mjpeg_frame_timeout_s = max(0.05, float(mjpeg_frame_timeout_s))
@@ -584,6 +587,7 @@ def create_web_app(
     now_playing_provider: NowPlayingProvider | None = None,
     extension_registry: ExtensionRegistry | None = None,
     extension_bridge: WebSocketExtensionBridge | None = None,
+    update_checker: Any | None = None,
     initial_config: AppConfig | None = None,
     port: int | None = None,
     shutdown_event: threading.Event | None = None,
@@ -603,6 +607,7 @@ def create_web_app(
         now_playing_provider=now_playing_provider,
         extension_registry=extension_registry,
         extension_bridge=extension_bridge,
+        update_checker=update_checker,
         initial_config=initial_config,
         active_port=port,
         shutdown_event=shutdown_event,
@@ -673,6 +678,31 @@ def create_web_app(
         if ctx.voice_orchestrator is not None:
             payload["voice"] = ctx.voice_orchestrator.get_status()
         return payload
+
+    @app.get("/api/updates/status")
+    async def get_updates_status() -> dict[str, Any]:
+        if ctx.update_checker is None:
+            return UpdateStatus(status="idle", current_version=ctx.app_version).to_dict()
+        status = ctx.update_checker.get_status()
+        return status.to_dict() if hasattr(status, "to_dict") else dict(status)
+
+    @app.post("/api/updates/check")
+    async def post_updates_check(request: Request) -> JSONResponse:
+        denied = _check_rest_origin(request, ctx)
+        if denied is not None:
+            return denied
+        if ctx.update_checker is None:
+            return JSONResponse(
+                status_code=503,
+                content=UpdateStatus(
+                    status="error",
+                    current_version=ctx.app_version,
+                    error="Verificador de actualizaciones no disponible.",
+                ).to_dict(),
+            )
+        status = await asyncio.to_thread(ctx.update_checker.check_now)
+        payload = status.to_dict() if hasattr(status, "to_dict") else dict(status)
+        return JSONResponse(status_code=200, content=payload)
 
     @app.get("/api/mode")
     async def get_mode() -> dict[str, Any]:

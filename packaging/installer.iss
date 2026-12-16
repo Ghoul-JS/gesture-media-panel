@@ -3,7 +3,7 @@
 
 #define MyAppName "Numbana"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "1.0.0"
 #endif
 #define MyAppPublisher "Gesture Media Panel"
 #define MyAppURL "https://github.com/Ghoul-JS/gesture-media-panel"

@@ -22,7 +22,7 @@
         <div class="brand-copy">
           <div class="brand-title-row">
             <h1>Gesture Media Panel</h1>
-            <span class="version-chip">v1.0</span>
+            <span class="version-chip" id="appVersionChip">v1.0.0</span>
           </div>
           <p class="subtitle">Local Studio · 100% offline · 127.0.0.1</p>
         </div>
@@ -70,6 +70,13 @@
       <span class="alert-code" id="alertCode">INFO</span>
       <span class="alert-msg" id="alertMessage"></span>
       <button type="button" class="alert-close" id="alertCloseBtn" aria-label="Cerrar aviso">&times;</button>
+    </div>
+
+    <div class="update-banner" id="updateBanner" hidden role="status" aria-live="polite">
+      <span class="update-badge">ACTUALIZACIÓN</span>
+      <span class="update-msg" id="updateBannerMessage">Hay una nueva versión de Numbana disponible</span>
+      <a class="btn btn-primary btn-xs update-download-link" id="updateDownloadLink" target="_blank" rel="noopener noreferrer">Descargar instalador</a>
+      <button type="button" class="alert-close" id="updateBannerCloseBtn" aria-label="Cerrar aviso de actualización">&times;</button>
     </div>
 
     <main class="workspace">
@@ -266,6 +273,14 @@
                     <span class="mini-switch-track"></span>
                   </span>
                 </label>
+              </div>
+
+              <div class="update-check-card" id="updateCheckCard">
+                <div class="update-check-copy">
+                  <span class="update-check-title">Versión de Numbana <strong class="update-version-tag" id="generalAppVersion">v1.0.0</strong></span>
+                  <span class="update-check-status" id="updateCheckStatus">Comprobación automática en GitHub Releases</span>
+                </div>
+                <button type="button" class="btn btn-ghost btn-xs" id="checkUpdatesBtn">Buscar actualizaciones</button>
               </div>
             </div>
 

@@ -10,14 +10,20 @@ Permite controlar YouTube (Chrome/Edge/Opera), Spotify y el volumen maestro o po
 
 ### 1. Instalación fácil en 1 clic (Windows — Recomendado)
 
-Descargá el instalador oficial **`NumbanaSetup.exe`** desde la última release:
+Descarga el instalador oficial **`NumbanaSetup-<versión>.exe`** desde la última release:
 
 👉 **[Descargar última versión (Releases)](https://github.com/Ghoul-JS/gesture-media-panel/releases/latest)**
 
-- Ejecutá **`NumbanaSetup-<versión>.exe`**: **no requiere instalar Python ni permisos de Administrador** (instalación por usuario en `%LOCALAPPDATA%\Programs\Numbana`, con acceso directo en Escritorio, Menú Inicio y arranque automático opcional).
-- También encontrás la versión portátil **`Numbana-<versión>-windows-portable.zip`** lista para descomprimir y ejecutar `Numbana.exe`.
-- **Nota sobre Windows SmartScreen**: al ser un binario open-source sin certificado comercial de firma de código, Windows puede mostrar *"Windows protegió su PC"*. Hacé clic en **"Más información"** → **"Ejecutar de todas formas"**.
-- **Claves opcionales gratuitas (Groq / Spotify)**: Numbana funciona de inmediato de forma local; si querés voz conversacional ultrarrápida y búsqueda/reproducción directa en Spotify, abrí **Settings → Voz** (`http://127.0.0.1:8765`) y agregá tu **Groq API Key** gratuita y/o tus credenciales de **Spotify**.
+1. **Descarga y ejecuta `NumbanaSetup-<versión>.exe`**: **no requiere instalar Python ni permisos de administrador** (instalación por usuario en `%LOCALAPPDATA%\Programs\Numbana`, con acceso directo en Escritorio, Menú Inicio y arranque automático opcional con Windows).
+2. **Windows SmartScreen**: al no contar con firma digital comercial, Windows puede mostrar la pantalla azul *"Windows protegió tu PC"*. Haz clic en **Más información** → **Ejecutar de todas formas**.
+3. **Primer inicio**: completa el asistente (**Siguiente → Instalar → Finalizar**) y abre **Numbana** desde el Escritorio o Menú Inicio. La primera vez se descargará el modelo local de voz automáticamente (~1 min).
+4. **Versión portátil (opcional)**: también tienes disponible **`Numbana-<versión>-windows-portable.zip`** si prefieres descomprimir y ejecutar `Numbana\Numbana.exe` sin instalar nada.
+5. **Actualizaciones automáticas**: Numbana te avisará automáticamente cuando haya una nueva versión disponible; actualizar conserva tu configuración guardada.
+
+**Claves opcionales gratuitas (Groq y Spotify):**
+Numbana ya funciona sin conexión y sin configurar ninguna clave (gestos con cámara, voz local y búsqueda en Spotify Desktop / YouTube). Si deseas activar funciones extra gratuitas, abre la burbuja flotante → **`⚙ Settings`** → pestaña **Voz** (o visita `http://127.0.0.1:8765`) y pega tus claves:
+- **Groq API Key** *(para reconocimiento de voz más rápido y asistente conversacional)*: crea una cuenta gratis en [console.groq.com](https://console.groq.com) y genera tu clave en [https://console.groq.com/keys](https://console.groq.com/keys).
+- **Spotify Client ID y Client Secret** *(para reproducción automática directa dentro de Spotify Desktop)*: entra a [https://developer.spotify.com/dashboard](https://developer.spotify.com/dashboard), crea una app gratis, usa `http://127.0.0.1:8765/callback` como **Redirect URI** y copia ambos valores en **Settings → Voz**.
 
 ### 2. Instalación desde código fuente (para desarrolladores)
 
@@ -30,7 +36,7 @@ py -3.11 -m venv .venv
 .\scripts\install_windows_launcher.ps1
 ```
 
-> Agregá `-AutoStart` al último comando si querés que Numbana inicie con Windows (o `-Uninstall` para quitar accesos directos y el comando `numbana`).
+> Agrega `-AutoStart` al último comando si quieres que Numbana inicie con Windows (o `-Uninstall` para quitar accesos directos y el comando `numbana`).
 
 ---
 

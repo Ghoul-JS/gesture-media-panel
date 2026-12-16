@@ -9,6 +9,7 @@ import logging
 import math
 import sys
 import threading
+import time
 import urllib.request
 import webbrowser
 from collections.abc import Callable, Mapping, Sequence
@@ -26,6 +27,8 @@ VALID_CONFIRM_DECISIONS: frozenset[str] = frozenset({"confirm", "cancel"})
 DEFAULT_BASE_URL: str = "http://127.0.0.1:8765"
 DEFAULT_TIMEOUT_S: float = 1.5
 DEFAULT_POLL_INTERVAL_S: float = 0.35
+UPDATE_POLL_INTERVAL_S: float = 30.0
+UPDATE_PENDING_RETRY_S: float = 5.0
 ORB_SIZE_PX: int = 64
 ORB_MARGIN_PX: int = 28
 DRAG_THRESHOLD_PX: int = 6
@@ -340,6 +343,77 @@ class BubbleApiClient:
             raise ValueError("target_app must be a non-empty string")
         return self._request_json("PUT", "/api/config", {"volume": {"target_app": cleaned}})
 
+    def fetch_update_status(self) -> dict[str, Any]:
+        """Read cached update check status via GET /api/updates/status."""
+        try:
+            resp = self._request_json("GET", "/api/updates/status")
+            return resp if isinstance(resp, dict) else {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def check_updates_now(self) -> dict[str, Any]:
+        """Trigger an immediate GitHub Releases check via POST /api/updates/check."""
+        return self._request_json("POST", "/api/updates/check", {})
+
+
+def is_safe_github_release_url(url: str) -> bool:
+    """Allow opening only verified https://github.com/ URLs from the desktop bubble."""
+    if not isinstance(url, str):
+        return False
+    cleaned = url.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        return False
+    if not cleaned.startswith("https://github.com/"):
+        return False
+    parsed = urlparse(cleaned)
+    return (
+        parsed.scheme == "https"
+        and parsed.hostname == "github.com"
+        and not parsed.username
+        and not parsed.password
+    )
+
+
+def extract_update_banner_info(state: Mapping[str, Any]) -> tuple[bool, str, str]:
+    """Extract (visible, banner_label, safe_download_url) from polled bubble state."""
+    update = state.get("update")
+    if not isinstance(update, Mapping):
+        return (False, "", "")
+    if not bool(update.get("update_available")):
+        return (False, "", "")
+
+    installer_url = str(update.get("installer_download_url") or "").strip()
+    release_url = str(update.get("release_url") or "").strip()
+    chosen_url = ""
+    if is_safe_github_release_url(installer_url):
+        chosen_url = installer_url
+    elif is_safe_github_release_url(release_url):
+        chosen_url = release_url
+
+    if not chosen_url:
+        return (False, "", "")
+
+    latest = str(update.get("latest_version") or "").strip().lstrip("vV")
+    label = f"Nueva versión v{latest} disponible" if latest else "Nueva versión disponible"
+    return (True, label, chosen_url)
+
+
+def open_update_download(
+    url: str,
+    *,
+    opener: Callable[[str], Any] = webbrowser.open,
+) -> bool:
+    """Open a verified https://github.com/ update URL in the system browser."""
+    if not is_safe_github_release_url(url):
+        logger.warning("Refused to open non-GitHub update URL: %r", url)
+        return False
+    try:
+        opener(url.strip())
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to open update URL %s: %s", url, exc)
+        return False
+
 
 def _extract_dialog_lines(state: Mapping[str, Any]) -> tuple[str, str]:
     """Extract (user_transcript, numbana_reply) strings cleanly from polled state."""
@@ -379,20 +453,22 @@ def _extract_pending_text(state: Mapping[str, Any]) -> str | None:
     return str(pending).strip() or "Confirmar acción pendiente"
 
 
-def run_bubble_ui(
-    base_url: str = DEFAULT_BASE_URL,
+def _create_bubble_windows(
     *,
-    on_quit: Callable[[], None] | None = None,
-) -> int:
-    """Launch the PySide6 floating Numbana orb and popover UI (lazy Qt import)."""
-    from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, Signal
+    api: BubbleApiClient,
+    run_async: Callable[[Callable[[], Any]], None],
+    open_settings: Callable[[], None],
+    quit_application: Callable[[], None],
+    open_update_url: Callable[[str], bool] = open_update_download,
+    on_popover_opened: Callable[[], None] | None = None,
+) -> tuple[Any, Any]:
+    """Instantiate the PySide6 (popover, orb) window pair with lazy Qt imports."""
+    from PySide6.QtCore import QPoint, QRectF, Qt, QTimer
     from PySide6.QtGui import (
         QAction,
         QColor,
         QConicalGradient,
         QCursor,
-        QFont,
-        QIcon,
         QMouseEvent,
         QPainter,
         QPainterPath,
@@ -412,35 +488,6 @@ def run_bubble_ui(
         QVBoxLayout,
         QWidget,
     )
-
-    api = BubbleApiClient(base_url=base_url)
-    settings_url = f"{api.base_url}/"
-    stop_event = threading.Event()
-    poll_wake_event = threading.Event()
-    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="numbana-bubble-api")
-    quit_called = threading.Event()
-
-    class _StateBridge(QObject):
-        state_updated = Signal(dict)
-
-    bridge = _StateBridge()
-
-    def _run_async(fn: Callable[[], Any]) -> None:
-        def _task() -> None:
-            try:
-                fn()
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Numbana bubble API action failed: %s", exc)
-            finally:
-                poll_wake_event.set()
-
-        executor.submit(_task)
-
-    def _open_settings() -> None:
-        try:
-            webbrowser.open(settings_url)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Failed to open Numbana settings URL %s: %s", settings_url, exc)
 
     _MENU_QSS = """
     QMenu {
@@ -667,6 +714,28 @@ def run_bubble_ui(
         background-color: rgba(51, 65, 85, 0.95);
         color: #f8fafc;
     }
+    QFrame#updateBanner {
+        background-color: rgba(16, 185, 129, 0.14);
+        border: 1px solid rgba(52, 211, 153, 0.45);
+        border-radius: 10px;
+    }
+    QLabel#updateBannerLabel {
+        font-size: 11px;
+        font-weight: 600;
+        color: #a7f3d0;
+    }
+    QPushButton#updateDownloadBtn {
+        background-color: #10b981;
+        color: #052e16;
+        border: none;
+        border-radius: 7px;
+        padding: 4px 10px;
+        font-size: 11px;
+        font-weight: 700;
+    }
+    QPushButton#updateDownloadBtn:hover {
+        background-color: #34d399;
+    }
     """
 
     class NumbanaPopoverWindow(QFrame):
@@ -688,6 +757,7 @@ def run_bubble_ui(
             self._slider_dragging = False
             self._updating_combo = False
             self._pending_volume: int | None = None
+            self._update_download_url = ""
 
             self._vol_debounce = QTimer(self)
             self._vol_debounce.setSingleShot(True)
@@ -723,6 +793,27 @@ def run_bubble_ui(
             header_row.addStretch(1)
             header_row.addWidget(close_btn)
             layout.addLayout(header_row)
+
+            # 1b. Sleek compact update banner (hidden until update_available is True)
+            self._update_banner = QFrame(card)
+            self._update_banner.setObjectName("updateBanner")
+            update_layout = QHBoxLayout(self._update_banner)
+            update_layout.setContentsMargins(10, 7, 10, 7)
+            update_layout.setSpacing(8)
+
+            self._update_label = QLabel("", self._update_banner)
+            self._update_label.setObjectName("updateBannerLabel")
+            self._update_label.setWordWrap(True)
+
+            self._update_download_btn = QPushButton("Descargar", self._update_banner)
+            self._update_download_btn.setObjectName("updateDownloadBtn")
+            self._update_download_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            self._update_download_btn.clicked.connect(self._on_update_download_clicked)
+
+            update_layout.addWidget(self._update_label, 1)
+            update_layout.addWidget(self._update_download_btn)
+            self._update_banner.setVisible(False)
+            layout.addWidget(self._update_banner)
 
             # 2. 4-Way Mode Selector: Gestos | Voz | Ambos | Pausar
             mode_bar = QFrame(card)
@@ -790,12 +881,12 @@ def run_bubble_ui(
             yes_btn = QPushButton("Confirmar", self._confirm_strip)
             yes_btn.setObjectName("confirmYesBtn")
             yes_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            yes_btn.clicked.connect(lambda: _run_async(lambda: api.resolve_confirmation("confirm")))
+            yes_btn.clicked.connect(lambda: run_async(lambda: api.resolve_confirmation("confirm")))
 
             no_btn = QPushButton("Cancelar", self._confirm_strip)
             no_btn.setObjectName("confirmNoBtn")
             no_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            no_btn.clicked.connect(lambda: _run_async(lambda: api.resolve_confirmation("cancel")))
+            no_btn.clicked.connect(lambda: run_async(lambda: api.resolve_confirmation("cancel")))
 
             confirm_btns.addWidget(yes_btn, 1)
             confirm_btns.addWidget(no_btn, 1)
@@ -859,7 +950,7 @@ def run_bubble_ui(
             settings_btn = QPushButton("⚙ Settings", card)
             settings_btn.setObjectName("settingsBtn")
             settings_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            settings_btn.clicked.connect(_open_settings)
+            settings_btn.clicked.connect(open_settings)
 
             footer_row.addWidget(self._conn_label)
             footer_row.addStretch(1)
@@ -880,10 +971,14 @@ def run_bubble_ui(
 
         def _on_mode_clicked(self, mode: str) -> None:
             self._set_active_mode_pill(mode)
-            _run_async(lambda: api.set_mode(mode))
+            run_async(lambda: api.set_mode(mode))
 
         def _on_talk_clicked(self) -> None:
-            _run_async(api.trigger_listen)
+            run_async(api.trigger_listen)
+
+        def _on_update_download_clicked(self) -> None:
+            if self._update_download_url:
+                open_update_url(self._update_download_url)
 
         def _on_mute_clicked(self) -> None:
             next_muted = not self._is_muted
@@ -891,7 +986,7 @@ def run_bubble_ui(
             self._mute_btn.setText("🔇" if next_muted else "🔊")
             target = self._target_combo.currentData()
             target_str = str(target) if target else None
-            _run_async(lambda: api.toggle_mute(muted=next_muted, target_app=target_str))
+            run_async(lambda: api.toggle_mute(muted=next_muted, target_app=target_str))
 
         def _on_slider_pressed(self) -> None:
             self._slider_dragging = True
@@ -914,14 +1009,14 @@ def run_bubble_ui(
             self._pending_volume = None
             target = self._target_combo.currentData()
             target_str = str(target) if target else None
-            _run_async(lambda: api.set_volume(val, target_app=target_str))
+            run_async(lambda: api.set_volume(val, target_app=target_str))
 
         def _on_target_changed(self, index: int) -> None:
             if self._updating_combo or index < 0:
                 return
             target = self._target_combo.itemData(index)
             if isinstance(target, str) and target.strip():
-                _run_async(lambda: api.set_target_app(target))
+                run_async(lambda: api.set_target_app(target))
 
         def _sync_audio_targets(
             self,
@@ -1024,7 +1119,20 @@ def run_bubble_ui(
                 self._confirm_strip.setVisible(True)
             else:
                 self._confirm_strip.setVisible(False)
-            if was_visible != self._confirm_strip.isVisible():
+
+            has_update, update_label, update_url = extract_update_banner_info(state)
+            update_was_visible = self._update_banner.isVisible()
+            self._update_download_url = update_url
+            if has_update:
+                self._update_label.setText(update_label)
+                self._update_banner.setVisible(True)
+            else:
+                self._update_banner.setVisible(False)
+
+            if (
+                was_visible != self._confirm_strip.isVisible()
+                or update_was_visible != self._update_banner.isVisible()
+            ):
                 self.adjustSize()
 
             audio = state.get("audio") if isinstance(state.get("audio"), Mapping) else {}
@@ -1067,6 +1175,7 @@ def run_bubble_ui(
             self._should_pulse = False
             self._mode = "both"
             self._voice_active = False
+            self._update_available = False
 
             self._pulse_phase = 0.0
             self._arc_angle = 0.0
@@ -1109,6 +1218,8 @@ def run_bubble_ui(
             if self._popover.isVisible():
                 self._popover.hide()
             else:
+                if on_popover_opened is not None:
+                    on_popover_opened()
                 self._reposition_popover()
                 self._popover.show()
                 self._popover.raise_()
@@ -1130,7 +1241,10 @@ def run_bubble_ui(
                 "SPEAKING",
                 "LISTENING_WAKE",
             )
-            self.setToolTip(f"Numbana · {short_label}")
+            has_update, _u_label, _u_url = extract_update_banner_info(state)
+            self._update_available = has_update
+            tooltip_suffix = " · Actualización disponible" if has_update else ""
+            self.setToolTip(f"Numbana · {short_label}{tooltip_suffix}")
 
             if should_pulse and not self._anim_timer.isActive():
                 self._anim_timer.start()
@@ -1239,6 +1353,17 @@ def run_bubble_ui(
             painter.setBrush(dot_fill)
             painter.drawEllipse(QRectF(dot_x - dot_r, dot_y - dot_r, dot_r * 2.0, dot_r * 2.0))
 
+            # 7. Subtle emerald update badge dot on top-right rim when an update is available
+            if self._update_available:
+                upd_r = 4.6
+                upd_x = body_rect.right() - 7.5
+                upd_y = body_rect.top() + 7.5
+                painter.setPen(QPen(QColor("#0b0f18"), 1.8))
+                painter.setBrush(QColor("#10b981"))
+                painter.drawEllipse(
+                    QRectF(upd_x - upd_r, upd_y - upd_r, upd_r * 2.0, upd_r * 2.0)
+                )
+
         def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
             if event.button() == Qt.MouseButton.LeftButton:
                 self._press_global = event.globalPosition().toPoint()
@@ -1284,7 +1409,7 @@ def run_bubble_ui(
             menu.setStyleSheet(_MENU_QSS)
 
             act_talk = QAction("🎙 Hablar con Numbana", menu)
-            act_talk.triggered.connect(lambda: _run_async(api.trigger_listen))
+            act_talk.triggered.connect(lambda: run_async(api.trigger_listen))
             menu.addAction(act_talk)
 
             menu.addSeparator()
@@ -1297,21 +1422,76 @@ def run_bubble_ui(
             ):
                 act = QAction(label, menu)
                 act.triggered.connect(
-                    lambda _c=False, m=mode_val: _run_async(lambda: api.set_mode(m))
+                    lambda _c=False, m=mode_val: run_async(lambda: api.set_mode(m))
                 )
                 menu.addAction(act)
 
             menu.addSeparator()
 
             act_settings = QAction("⚙ Abrir Settings", menu)
-            act_settings.triggered.connect(_open_settings)
+            act_settings.triggered.connect(open_settings)
             menu.addAction(act_settings)
 
             act_quit = QAction("Salir", menu)
-            act_quit.triggered.connect(_quit_application)
+            act_quit.triggered.connect(quit_application)
             menu.addAction(act_quit)
 
             menu.exec(global_pos)
+
+    popover = NumbanaPopoverWindow()
+    orb = NumbanaOrbWindow(popover)
+    return popover, orb
+
+
+def run_bubble_ui(
+    base_url: str = DEFAULT_BASE_URL,
+    *,
+    on_quit: Callable[[], None] | None = None,
+) -> int:
+    """Launch the PySide6 floating Numbana orb and popover UI (lazy Qt import)."""
+    from PySide6.QtCore import QObject, QTimer, Signal
+    from PySide6.QtGui import QFont, QIcon
+    from PySide6.QtWidgets import QApplication
+
+    api = BubbleApiClient(base_url=base_url)
+    settings_url = f"{api.base_url}/"
+    stop_event = threading.Event()
+    poll_wake_event = threading.Event()
+    update_poll_event = threading.Event()
+    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="numbana-bubble-api")
+    quit_called = threading.Event()
+
+    update_state_lock = threading.Lock()
+    cached_update_status: dict[str, Any] = {}
+
+    class _StateBridge(QObject):
+        state_updated = Signal(dict)
+
+    bridge = _StateBridge()
+
+    def _run_async(fn: Callable[[], Any]) -> None:
+        def _task() -> None:
+            try:
+                fn()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Numbana bubble API action failed: %s", exc)
+            finally:
+                poll_wake_event.set()
+
+        executor.submit(_task)
+
+    def _open_settings() -> None:
+        try:
+            webbrowser.open(settings_url)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to open Numbana settings URL %s: %s", settings_url, exc)
+
+    def _on_popover_opened() -> None:
+        with update_state_lock:
+            status_val = str(cached_update_status.get("status") or "")
+        if status_val in ("", "idle", "checking"):
+            update_poll_event.set()
+            poll_wake_event.set()
 
     app = QApplication.instance()
     if app is None:
@@ -1325,14 +1505,7 @@ def run_bubble_ui(
         ico_path = ensure_numbana_ico()
         app.setWindowIcon(QIcon(str(ico_path)))
 
-    popover = NumbanaPopoverWindow()
-    orb = NumbanaOrbWindow(popover)
-
-    def _on_state_updated(state: dict[str, Any]) -> None:
-        orb.apply_state(state)
-        popover.apply_state(state)
-
-    bridge.state_updated.connect(_on_state_updated)
+    windows_holder: list[tuple[Any, Any]] = []
 
     def _quit_application() -> None:
         if quit_called.is_set():
@@ -1340,20 +1513,66 @@ def run_bubble_ui(
         quit_called.set()
         stop_event.set()
         poll_wake_event.set()
-        popover.hide()
-        orb.hide()
+        if windows_holder:
+            pop_w, orb_w = windows_holder[0]
+            pop_w.hide()
+            orb_w.hide()
         if on_quit is not None:
             with contextlib.suppress(Exception):
                 on_quit()
         app.quit()
 
+    popover, orb = _create_bubble_windows(
+        api=api,
+        run_async=_run_async,
+        open_settings=_open_settings,
+        quit_application=_quit_application,
+        open_update_url=open_update_download,
+        on_popover_opened=_on_popover_opened,
+    )
+    windows_holder.append((popover, orb))
+
+    def _on_state_updated(state: dict[str, Any]) -> None:
+        orb.apply_state(state)
+        popover.apply_state(state)
+
+    bridge.state_updated.connect(_on_state_updated)
     app.aboutToQuit.connect(_quit_application)
 
     def _poll_loop() -> None:
+        has_polled_updates = False
+        last_update_poll_s = 0.0
         while not stop_event.is_set():
             state = api.fetch_state()
             if stop_event.is_set():
                 break
+
+            if state.get("connected"):
+                now_s = time.monotonic()
+                with update_state_lock:
+                    cur_status = str(cached_update_status.get("status") or "")
+                elapsed_s = now_s - last_update_poll_s
+                is_pending = cur_status in ("", "idle", "checking")
+                should_poll_updates = (
+                    update_poll_event.is_set()
+                    or not has_polled_updates
+                    or (is_pending and elapsed_s >= UPDATE_PENDING_RETRY_S)
+                    or elapsed_s >= UPDATE_POLL_INTERVAL_S
+                )
+                if should_poll_updates:
+                    update_poll_event.clear()
+                    fetched_upd = api.fetch_update_status()
+                    has_polled_updates = True
+                    last_update_poll_s = now_s
+                    if fetched_upd:
+                        with update_state_lock:
+                            cached_update_status.clear()
+                            cached_update_status.update(fetched_upd)
+
+                with update_state_lock:
+                    if cached_update_status:
+                        state["update"] = dict(cached_update_status)
+
             with contextlib.suppress(RuntimeError):
                 bridge.state_updated.emit(state)
             poll_wake_event.wait(DEFAULT_POLL_INTERVAL_S)

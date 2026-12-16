@@ -186,6 +186,7 @@ def _build_test_stack(
     allowed_extension_origins: tuple[str, ...] = (),
     smtc_available: bool = False,
     voice_orchestrator: Any | None = None,
+    update_checker: Any | None = None,
 ) -> tuple[
     Any,
     JsonConfigRepository,
@@ -213,6 +214,7 @@ def _build_test_stack(
         voice_orchestrator=voice_orchestrator,
         now_playing_provider=now_playing,
         extension_registry=ExtensionRegistry(),
+        update_checker=update_checker,
         initial_config=cfg,
         port=8765,
         mjpeg_frame_timeout_s=0.1,
@@ -662,6 +664,11 @@ def test_static_web_panel_served_cleanly_without_cdn_or_eager_mjpeg(tmp_path: Pa
     assert 'id="voiceMicRmsOut"' in html
     assert 'id="voiceLlmProvider"' in html
     assert 'data-config-tab="voice"' in html
+    assert 'id="updateBanner"' in html
+    assert 'id="updateDownloadLink"' in html
+    assert 'id="checkUpdatesBtn"' in html
+    assert 'id="generalAppVersion"' in html
+    assert 'id="updateCheckStatus"' in html
     assert 'id="uiTooltip"' in html
     assert 'data-tooltip-key="ducking_level"' in html
     assert ".voice-state-SPEAKING" in css
@@ -1432,3 +1439,77 @@ def test_audio_volume_endpoint_sets_level_mute_target_and_guards_origin(tmp_path
         ).status_code
         == 403
     )
+
+
+def test_updates_status_and_check_endpoints_with_origin_guard(tmp_path: Path) -> None:
+    from gesture_media_panel.domain.update_models import UpdateStatus
+
+    # 1. Default without update_checker configured -> idle on GET, 503 on POST
+    app_default, *_ = _build_test_stack(tmp_path / "default")
+    client_default = TestClient(app_default)
+    idle_resp = client_default.get("/api/updates/status")
+    assert idle_resp.status_code == 200
+    assert idle_resp.json()["status"] == "idle"
+    assert idle_resp.json()["update_available"] is False
+
+    unavail_resp = client_default.post(
+        "/api/updates/check",
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert unavail_resp.status_code == 503
+
+    # 2. Wired update_checker -> GET returns cached status, POST invokes check_now
+    class _FakeUpdateChecker:
+        def __init__(self) -> None:
+            self.checks = 0
+            self._status = UpdateStatus(status="idle", current_version="1.0.0")
+
+        def get_status(self) -> UpdateStatus:
+            return self._status
+
+        def check_now(self) -> UpdateStatus:
+            self.checks += 1
+            self._status = UpdateStatus(
+                status="update_available",
+                current_version="1.0.0",
+                latest_version="1.2.0",
+                update_available=True,
+                release_url="https://github.com/Ghoul-JS/gesture-media-panel/releases/tag/v1.2.0",
+                installer_download_url=(
+                    "https://github.com/Ghoul-JS/gesture-media-panel/releases/download/"
+                    "v1.2.0/NumbanaSetup-1.2.0.exe"
+                ),
+                release_name="Numbana v1.2.0",
+                checked_at_ms=999999,
+            )
+            return self._status
+
+    checker = _FakeUpdateChecker()
+    app, *_ = _build_test_stack(tmp_path / "wired", update_checker=checker)
+    client = TestClient(app)
+
+    assert client.get("/api/updates/status").json()["status"] == "idle"
+
+    # Bad Origin on POST /api/updates/check -> 403
+    bad_origin_resp = client.post(
+        "/api/updates/check",
+        headers={"Origin": "https://evil.example"},
+    )
+    assert bad_origin_resp.status_code == 403
+    assert checker.checks == 0
+
+    # Valid Origin -> runs check_now and returns update_available payload
+    ok_resp = client.post(
+        "/api/updates/check",
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert ok_resp.status_code == 200
+    body = ok_resp.json()
+    assert checker.checks == 1
+    assert body["status"] == "update_available"
+    assert body["latest_version"] == "1.2.0"
+    assert body["update_available"] is True
+    assert body["installer_download_url"].endswith("NumbanaSetup-1.2.0.exe")
+
+    # Subsequent GET reflects cached status
+    assert client.get("/api/updates/status").json() == body

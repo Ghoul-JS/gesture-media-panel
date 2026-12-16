@@ -60,6 +60,12 @@ from gesture_media_panel.domain.smoothing import (
     SignalSmoother,
     SmoothedHandSignals,
 )
+from gesture_media_panel.domain.update_models import (
+    UpdateState,
+    UpdateStatus,
+    is_newer_version,
+    parse_semver,
+)
 from gesture_media_panel.domain.voice_events import (
     VoiceActionEvent,
     VoiceActionStatus,
@@ -133,6 +139,8 @@ __all__ = [
     "SystemStatusEvent",
     "TOOL_RISK_REGISTRY",
     "ToolCall",
+    "UpdateState",
+    "UpdateStatus",
     "VALID_TTS_VOICES",
     "VALID_WAKE_WORD_MODES",
     "VoiceActionEvent",
@@ -154,10 +162,12 @@ __all__ = [
     "extract_numbana_wake_command",
     "extract_target_app",
     "finger_extension_ratios",
+    "is_newer_version",
     "normalize_utterance",
     "palm_center",
     "palm_scale",
     "parse_confirmation_reply",
+    "parse_semver",
     "pinch_ratio",
     "victory_spread_ratio",
 ]

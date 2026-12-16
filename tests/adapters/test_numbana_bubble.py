@@ -15,10 +15,14 @@ from gesture_media_panel.adapters.desktop import (
     BubbleApiClient,
     compute_popover_position,
     ensure_numbana_ico,
+    extract_update_banner_info,
     generate_numbana_icon_image,
+    is_safe_github_release_url,
+    open_update_download,
     resolve_orb_visual,
     run_bubble_ui,
 )
+from gesture_media_panel.adapters.desktop.numbana_bubble import _create_bubble_windows
 
 
 class _FakeHttpResponse:
@@ -315,6 +319,183 @@ class TestBubbleApiClient:
         state = client.fetch_state()
         assert state["connected"] is False
         assert "backend offline" in state["error"]
+
+    def test_fetch_and_check_update_status_endpoints(self) -> None:
+        opener = _RecordingOpener(
+            {
+                ("GET", "/api/updates/status"): {
+                    "status": "update_available",
+                    "current_version": "1.0.0",
+                    "latest_version": "1.2.0",
+                    "update_available": True,
+                },
+                ("POST", "/api/updates/check"): {
+                    "status": "up_to_date",
+                    "current_version": "1.0.0",
+                    "latest_version": "1.0.0",
+                    "update_available": False,
+                },
+            }
+        )
+        client = BubbleApiClient("http://127.0.0.1:8765", opener=opener)
+
+        got = client.fetch_update_status()
+        assert got["update_available"] is True
+        assert opener.calls[0]["method"] == "GET"
+        assert opener.calls[0]["url"] == "http://127.0.0.1:8765/api/updates/status"
+
+        checked = client.check_updates_now()
+        assert checked["status"] == "up_to_date"
+        assert opener.calls[1]["method"] == "POST"
+        assert opener.calls[1]["url"] == "http://127.0.0.1:8765/api/updates/check"
+
+
+class TestBubbleUpdateBanner:
+    """Tests for update URL safety, banner extraction, and Qt popover/orb update UI."""
+
+    def test_safe_github_url_and_open_download(self) -> None:
+        good_url = (
+            "https://github.com/Ghoul-JS/gesture-media-panel/releases/download/"
+            "v1.2.0/NumbanaSetup-1.2.0.exe"
+        )
+        assert is_safe_github_release_url(good_url) is True
+        assert is_safe_github_release_url("https://evil.example/NumbanaSetup.exe") is False
+        assert is_safe_github_release_url("http://github.com/foo/bar") is False
+        assert is_safe_github_release_url("https://github.com@evil.example/x") is False
+
+        opened: list[str] = []
+        assert open_update_download(good_url, opener=opened.append) is True
+        assert opened == [good_url]
+
+        assert open_update_download("https://evil.example/bad.exe", opener=opened.append) is False
+        assert opened == [good_url]
+
+    def test_extract_update_banner_info_prefers_installer_and_rejects_untrusted(self) -> None:
+        installer_url = (
+            "https://github.com/Ghoul-JS/gesture-media-panel/releases/download/"
+            "v1.4.0/NumbanaSetup-1.4.0.exe"
+        )
+        release_url = "https://github.com/Ghoul-JS/gesture-media-panel/releases/tag/v1.4.0"
+
+        visible, label, url = extract_update_banner_info(
+            {
+                "update": {
+                    "update_available": True,
+                    "latest_version": "1.4.0",
+                    "installer_download_url": installer_url,
+                    "release_url": release_url,
+                }
+            }
+        )
+        assert visible is True
+        assert label == "Nueva versión v1.4.0 disponible"
+        assert url == installer_url
+
+        # Falls back to release_url if installer URL is untrusted
+        visible_fb, _label_fb, url_fb = extract_update_banner_info(
+            {
+                "update": {
+                    "update_available": True,
+                    "latest_version": "1.4.0",
+                    "installer_download_url": "https://evil.example/bad.exe",
+                    "release_url": release_url,
+                }
+            }
+        )
+        assert visible_fb is True
+        assert url_fb == release_url
+
+        # Hidden when both URLs are untrusted or update_available is False
+        assert extract_update_banner_info(
+            {
+                "update": {
+                    "update_available": True,
+                    "latest_version": "1.4.0",
+                    "installer_download_url": "https://evil.example/bad.exe",
+                    "release_url": "https://evil.example/release",
+                }
+            }
+        ) == (False, "", "")
+        assert extract_update_banner_info({"update": {"update_available": False}}) == (
+            False,
+            "",
+            "",
+        )
+
+    def test_popover_update_banner_visibility_and_download_click(self) -> None:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        assert app is not None
+
+        opened_urls: list[str] = []
+
+        def _fake_open(url: str) -> bool:
+            opened_urls.append(url)
+            return True
+
+        client = BubbleApiClient("http://127.0.0.1:8765", opener=_RecordingOpener())
+        popover, orb = _create_bubble_windows(
+            api=client,
+            run_async=lambda fn: fn(),
+            open_settings=lambda: None,
+            quit_application=lambda: None,
+            open_update_url=_fake_open,
+        )
+
+        # Initially hidden
+        assert popover._update_banner.isHidden() is True
+        assert orb._update_available is False
+
+        dl_url = (
+            "https://github.com/Ghoul-JS/gesture-media-panel/releases/download/"
+            "v1.5.0/NumbanaSetup-1.5.0.exe"
+        )
+        state_with_update = {
+            "connected": True,
+            "mode": "both",
+            "fsm_state": "IDLE",
+            "audio": {"volume": 0.5, "muted": False, "configured_target": "master"},
+            "voice": {"state": "IDLE"},
+            "update": {
+                "status": "update_available",
+                "current_version": "1.0.0",
+                "latest_version": "1.5.0",
+                "update_available": True,
+                "release_url": "https://github.com/Ghoul-JS/gesture-media-panel/releases/tag/v1.5.0",
+                "installer_download_url": dl_url,
+            },
+        }
+        orb.apply_state(state_with_update)
+        popover.apply_state(state_with_update)
+
+        assert popover._update_banner.isHidden() is False
+        assert popover._update_label.text() == "Nueva versión v1.5.0 disponible"
+        assert orb._update_available is True
+        assert "Actualización disponible" in orb.toolTip()
+
+        # Clicking "Descargar" opens the verified GitHub installer URL
+        popover._update_download_btn.click()
+        assert opened_urls == [dl_url]
+
+        # Applying up-to-date state hides the banner and clears orb badge
+        state_up_to_date = dict(state_with_update)
+        state_up_to_date["update"] = {
+            "status": "up_to_date",
+            "current_version": "1.5.0",
+            "latest_version": "1.5.0",
+            "update_available": False,
+        }
+        orb.apply_state(state_up_to_date)
+        popover.apply_state(state_up_to_date)
+        assert popover._update_banner.isHidden() is True
+        assert orb._update_available is False
+
+        popover.close()
+        orb.close()
 
 
 def test_pyside6_import_and_lazy_entrypoint_available() -> None:
