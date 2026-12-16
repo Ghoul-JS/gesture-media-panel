@@ -2069,3 +2069,81 @@ def test_play_media_speaks_real_matched_track_or_honest_fallback_and_cancel_noop
     assert orch.get_status()["last_reply"] == "Cancelado."
     assert tts.spoken[-1] == ("Cancelado.", "es", False)
     assert planner.calls == []
+
+
+def test_punctuation_only_transcript_ignored_and_open_url_passes_browser_arg() -> None:
+    tts = FakeTTS(available=True)
+
+    class BrowserAwareOSExecutor(FakeOSExecutor):
+        def __init__(self) -> None:
+            super().__init__(supported_tools={"open_url", "open_app"})
+            self.next_message = "Abriendo en Opera."
+
+        def execute_tool(self, tool_name: str, args: Mapping[str, Any]) -> OSActionResult:
+            self.calls.append((tool_name, dict(args)))
+            return OSActionResult(ok=True, message=self.next_message)
+
+    os_exec = BrowserAwareOSExecutor()
+    planner = FakeIntentPlanner(
+        ActionPlan(
+            source="llm_planner",
+            transcript=".",
+            calls=(
+                ToolCall(
+                    tool_name="open_app",
+                    args={"app_name": "Opera"},
+                    risk=ActionRisk.SAFE,
+                    summary="Abrir Opera",
+                ),
+            ),
+            spoken_response="Abriendo Opera.",
+        )
+    )
+    base_orch, mic, stt, audio, _, _, _, pub, clock = _make_stack(
+        transcript=".",
+        voice_cfg=VoiceConfig(enabled=True, tts_enabled=True, language="es"),
+        intent_planner=planner,
+    )
+    orch = VoiceOrchestrator(
+        audio_capture=mic,
+        stt=stt,
+        audio_controller=audio,
+        command_dispatcher=base_orch._command_dispatcher,
+        config=base_orch.config,
+        event_publisher=pub,
+        intent_planner=planner,
+        clock_ms_fn=clock,
+        tts=tts,
+        os_executor=os_exec,
+    )
+
+    # 1. Punctuation-only STT transcript (".") is ignored without calling LLM or OS tools
+    cycle_res = orch.run_listen_cycle(source="hotkey")
+    assert cycle_res is None
+    assert planner.calls == []
+    assert os_exec.calls == []
+    assert orch.state is VoiceState.IDLE
+
+    # Direct punctuation-only text command also skips LLM cleanly
+    punct_action = orch.process_transcript("...")
+    assert punct_action.status == "unmatched"
+    assert planner.calls == []
+    assert os_exec.calls == []
+
+    # 2. Browser-targeted open_url passes browser argument through to os_executor
+    act_opera = orch.trigger_text_command("Abre Telegram en Opera.")
+    assert act_opera.status == "executed"
+    assert act_opera.tool_name == "open_url"
+    assert os_exec.calls[-1] == (
+        "open_url",
+        {"url": "https://web.telegram.org", "browser": "opera"},
+    )
+
+    # 3. Fallback messages from open_url / open_app are surfaced to spoken reply
+    os_exec.next_message = (
+        "No encontré Chrome instalado; lo abrí en tu navegador predeterminado."
+    )
+    act_fallback = orch.trigger_text_command("Abre Telegram en Chrome.")
+    assert act_fallback.status == "executed"
+    assert orch.get_status()["last_reply"] == os_exec.next_message
+    assert tts.spoken[-1] == (os_exec.next_message, "es", False)

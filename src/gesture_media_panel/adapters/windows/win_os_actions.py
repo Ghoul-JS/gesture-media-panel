@@ -39,6 +39,14 @@ from gesture_media_panel.adapters.windows.win32_sendinput import (
     SendInputCallable,
     _default_win32_send_input,
 )
+from gesture_media_panel.domain.web_catalog import (
+    get_browser_display_name,
+    is_valid_http_url,
+    resolve_browser_alias,
+    resolve_known_web_app,
+    resolve_web_target,
+    split_target_and_browser,
+)
 from gesture_media_panel.ports.os_control import OSActionResult
 
 logger = logging.getLogger(__name__)
@@ -1231,6 +1239,166 @@ ClipboardReadFn = Callable[[], str]
 ProcessIterFn = Callable[[], Iterable[Any]]
 StartAppsLoaderFn = Callable[[], Sequence[tuple[str, str]]]
 UrlOpenerFn = Callable[..., Any]
+BrowserResolverFn = Callable[[str], str | None]
+
+
+@dataclass(frozen=True, slots=True)
+class _BrowserSpec:
+    """Windows discovery metadata for a known desktop web browser."""
+
+    env_rel_paths: tuple[tuple[str, tuple[str, ...]], ...]
+    registry_exes: tuple[str, ...]
+    which_exes: tuple[str, ...]
+    shortcut_keywords: tuple[str, ...]
+
+
+_BROWSER_SPECS: Mapping[str, _BrowserSpec] = {
+    "opera": _BrowserSpec(
+        env_rel_paths=(
+            ("LOCALAPPDATA", ("Programs", "Opera", "opera.exe")),
+            ("LOCALAPPDATA", ("Programs", "Opera", "launcher.exe")),
+            ("ProgramFiles", ("Opera", "opera.exe")),
+            ("ProgramFiles", ("Opera", "launcher.exe")),
+            ("LOCALAPPDATA", ("Programs", "Opera GX", "opera.exe")),
+            ("LOCALAPPDATA", ("Programs", "Opera GX", "launcher.exe")),
+            ("ProgramFiles", ("Opera GX", "opera.exe")),
+            ("ProgramFiles", ("Opera GX", "launcher.exe")),
+        ),
+        registry_exes=("opera.exe", "launcher.exe"),
+        which_exes=("opera.exe", "opera"),
+        shortcut_keywords=("opera", "opera gx"),
+    ),
+    "opera gx": _BrowserSpec(
+        env_rel_paths=(
+            ("LOCALAPPDATA", ("Programs", "Opera GX", "opera.exe")),
+            ("LOCALAPPDATA", ("Programs", "Opera GX", "launcher.exe")),
+            ("ProgramFiles", ("Opera GX", "opera.exe")),
+            ("ProgramFiles", ("Opera GX", "launcher.exe")),
+            ("LOCALAPPDATA", ("Programs", "Opera", "opera.exe")),
+            ("LOCALAPPDATA", ("Programs", "Opera", "launcher.exe")),
+            ("ProgramFiles", ("Opera", "opera.exe")),
+            ("ProgramFiles", ("Opera", "launcher.exe")),
+        ),
+        registry_exes=("opera.exe", "launcher.exe"),
+        which_exes=("opera.exe", "opera"),
+        shortcut_keywords=("opera gx", "opera"),
+    ),
+    "chrome": _BrowserSpec(
+        env_rel_paths=(
+            ("ProgramFiles", ("Google", "Chrome", "Application", "chrome.exe")),
+            ("ProgramFiles(x86)", ("Google", "Chrome", "Application", "chrome.exe")),
+            ("LOCALAPPDATA", ("Google", "Chrome", "Application", "chrome.exe")),
+        ),
+        registry_exes=("chrome.exe",),
+        which_exes=("chrome.exe", "chrome"),
+        shortcut_keywords=("google chrome", "chrome"),
+    ),
+    "edge": _BrowserSpec(
+        env_rel_paths=(
+            ("ProgramFiles(x86)", ("Microsoft", "Edge", "Application", "msedge.exe")),
+            ("ProgramFiles", ("Microsoft", "Edge", "Application", "msedge.exe")),
+            ("LOCALAPPDATA", ("Microsoft", "Edge", "Application", "msedge.exe")),
+        ),
+        registry_exes=("msedge.exe",),
+        which_exes=("msedge.exe", "msedge"),
+        shortcut_keywords=("microsoft edge", "edge"),
+    ),
+    "firefox": _BrowserSpec(
+        env_rel_paths=(
+            ("ProgramFiles", ("Mozilla Firefox", "firefox.exe")),
+            ("ProgramFiles(x86)", ("Mozilla Firefox", "firefox.exe")),
+            ("LOCALAPPDATA", ("Mozilla Firefox", "firefox.exe")),
+        ),
+        registry_exes=("firefox.exe",),
+        which_exes=("firefox.exe", "firefox"),
+        shortcut_keywords=("mozilla firefox", "firefox"),
+    ),
+    "brave": _BrowserSpec(
+        env_rel_paths=(
+            ("ProgramFiles", ("BraveSoftware", "Brave-Browser", "Application", "brave.exe")),
+            ("ProgramFiles(x86)", ("BraveSoftware", "Brave-Browser", "Application", "brave.exe")),
+            ("LOCALAPPDATA", ("BraveSoftware", "Brave-Browser", "Application", "brave.exe")),
+        ),
+        registry_exes=("brave.exe",),
+        which_exes=("brave.exe", "brave"),
+        shortcut_keywords=("brave",),
+    ),
+    "vivaldi": _BrowserSpec(
+        env_rel_paths=(
+            ("LOCALAPPDATA", ("Vivaldi", "Application", "vivaldi.exe")),
+            ("ProgramFiles", ("Vivaldi", "Application", "vivaldi.exe")),
+            ("ProgramFiles(x86)", ("Vivaldi", "Application", "vivaldi.exe")),
+        ),
+        registry_exes=("vivaldi.exe",),
+        which_exes=("vivaldi.exe", "vivaldi"),
+        shortcut_keywords=("vivaldi",),
+    ),
+}
+
+
+def _query_app_paths_registry(exe_name: str) -> str | None:
+    """Query Windows HKCU/HKLM App Paths registry for a browser executable."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg  # noqa: PLC0415
+    except ImportError:
+        return None
+
+    subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                value, _ = winreg.QueryValueEx(key, None)
+        except OSError:
+            continue
+        candidate = str(value or "").strip().strip('"')
+        if candidate:
+            try:
+                if Path(candidate).is_file():
+                    return candidate
+            except OSError:
+                continue
+    return None
+
+
+def _resolve_lnk_target(lnk_path: str) -> str | None:
+    """Read a Windows .lnk shortcut TargetPath safely without shell interpolation."""
+    if sys.platform != "win32" or not lnk_path or not Path(lnk_path).is_file():
+        return None
+    env = dict(os.environ)
+    env["_NUMBANA_LNK_PATH"] = lnk_path
+    cmd = [
+        "powershell",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        (
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+            "(New-Object -ComObject WScript.Shell)"
+            ".CreateShortcut($env:_NUMBANA_LNK_PATH).TargetPath"
+        ),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=START_APPS_TIMEOUT_SECONDS,
+            creationflags=CREATE_NO_WINDOW,
+            env=env,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        target = (proc.stdout or "").strip().lstrip("\ufeff").strip('"')
+        if target and target.lower().endswith(".exe") and Path(target).is_file():
+            return target
+    except Exception:
+        logger.debug("Failed resolving .lnk target for %s", lnk_path, exc_info=True)
+    return None
 
 
 class NullOSActionExecutor:
@@ -1280,6 +1448,7 @@ class Win32OSActionExecutor:
         spotify_client_id: str = "",
         spotify_client_secret: str = "",
         url_opener_fn: UrlOpenerFn | None = None,
+        browser_resolver_fn: BrowserResolverFn | None = None,
     ) -> None:
         self._startfile_fn: StartfileFn = startfile_fn or _default_startfile
         self._popen_fn: PopenFn = popen_fn or _default_popen
@@ -1337,6 +1506,7 @@ class Win32OSActionExecutor:
         self._active_timers: set[Any] = set()
 
         self._url_opener_fn: UrlOpenerFn = url_opener_fn or urllib.request.urlopen
+        self._browser_resolver_fn: BrowserResolverFn | None = browser_resolver_fn
         self._spotify_lock = threading.Lock()
         self._spotify_client_id: str = str(spotify_client_id or "").strip()
         self._spotify_client_secret: str = str(spotify_client_secret or "").strip()
@@ -1408,7 +1578,10 @@ class Win32OSActionExecutor:
             if tool_name == "press_hotkey":
                 return self._press_hotkey(str(safe_args.get("keys", "")))
             if tool_name == "open_url":
-                return self._open_url(str(safe_args.get("url", "")))
+                return self._open_url(
+                    str(safe_args.get("url", "")),
+                    browser=str(safe_args.get("browser", "") or ""),
+                )
             if tool_name == "open_folder":
                 return self._open_folder(str(safe_args.get("folder", "")))
             if tool_name == "take_screenshot":
@@ -1497,18 +1670,18 @@ class Win32OSActionExecutor:
                     entries.append(entry)
 
             for root in self._start_menu_dirs:
-                if not root.exists():
-                    continue
                 try:
+                    if not root.exists():
+                        continue
                     for path in sorted(root.rglob("*.lnk")):
                         _add_shortcut(path)
                 except Exception:
                     logger.debug("Failed scanning Start Menu dir %s", root, exc_info=True)
 
             for root in self._desktop_dirs:
-                if not root.exists():
-                    continue
                 try:
+                    if not root.exists():
+                        continue
                     for path in sorted(root.glob("*.lnk")):
                         _add_shortcut(path)
                 except Exception:
@@ -1675,7 +1848,20 @@ class Win32OSActionExecutor:
     # Tool implementations
     # ------------------------------------------------------------------
 
+    def open_app(self, app_name: str) -> OSActionResult:
+        """Launch a desktop app by alias/shortcut/StartApps, falling back to known web apps."""
+        return self._open_app(app_name)
+
     def _open_app(self, app_name: str) -> OSActionResult:
+        # 0. Defensive split if caller passed "<target> en <browser>" to open_app
+        split_browser = split_target_and_browser(app_name)
+        if split_browser is not None:
+            raw_target, canonical_browser = split_browser
+            web_target = resolve_web_target(raw_target, allow_spotify=True)
+            if web_target is not None:
+                web_url, _label = web_target
+                return self._open_url(web_url, browser=canonical_browser)
+
         clean_raw = _strip_exe_suffix(app_name)
         norm_query = normalize_app_name(clean_raw)
         if not norm_query:
@@ -1720,6 +1906,27 @@ class Win32OSActionExecutor:
                     message=f"Abriendo {clean_raw}.",
                     data={"app": clean_raw, "target": found, "source": "path"},
                 )
+
+        # 4. Smart web-app fallback when desktop app is not installed (excludes plain Spotify)
+        web_fallback = resolve_known_web_app(norm_query, allow_spotify=False)
+        if web_fallback is not None:
+            web_url, web_label = web_fallback
+            url_res = self._open_url(web_url)
+            if url_res.ok:
+                return OSActionResult(
+                    ok=True,
+                    message=(
+                        f"No encontré la app de escritorio de {clean_raw}; "
+                        f"abrí {clean_raw} en tu navegador."
+                    ),
+                    data={
+                        "app": clean_raw,
+                        "url": web_url,
+                        "label": web_label,
+                        "source": "web_fallback",
+                    },
+                )
+            return url_res
 
         return OSActionResult(ok=False, message=f"No encontré la aplicación {clean_raw}.")
 
@@ -2702,18 +2909,110 @@ class Win32OSActionExecutor:
             data={"keys": canonical_combo, "events": expected},
         )
 
-    def _open_url(self, url: str) -> OSActionResult:
+    def _resolve_browser_executable(self, browser: str) -> str | None:
+        """Resolve a canonical browser name to an installed Windows executable path."""
+        canonical = resolve_browser_alias(browser)
+        if not canonical:
+            return None
+
+        if self._browser_resolver_fn is not None:
+            resolved = self._browser_resolver_fn(canonical)
+            return str(resolved).strip() if resolved else None
+
+        spec = _BROWSER_SPECS.get(canonical)
+        if spec is None:
+            return None
+
+        # 1. Standard Windows install paths
+        for env_var, rel_parts in spec.env_rel_paths:
+            base = os.environ.get(env_var, "").strip()
+            if not base:
+                continue
+            candidate = Path(base).joinpath(*rel_parts)
+            try:
+                if candidate.is_file():
+                    return str(candidate)
+            except OSError:
+                continue
+
+        # 2. Windows Registry App Paths (HKCU then HKLM)
+        for reg_exe in spec.registry_exes:
+            reg_path = _query_app_paths_registry(reg_exe)
+            if reg_path:
+                return reg_path
+
+        # 3. PATH lookup via injectable which_fn
+        for which_exe in spec.which_exes:
+            which_path = self._which_fn(which_exe)
+            if which_path:
+                return which_path
+
+        # 4. Discovered desktop / Start Menu .lnk shortcuts
+        for keyword in spec.shortcut_keywords:
+            entry = self._find_best_app_match(keyword)
+            if entry is not None and entry.source == "shortcut":
+                lnk_target = _resolve_lnk_target(entry.target)
+                if lnk_target:
+                    return lnk_target
+
+        return None
+
+    def open_url(self, url: str, browser: str = "") -> OSActionResult:
+        """Open a validated http/https URL in an optional target browser or the OS default."""
+        return self._open_url(url, browser=browser)
+
+    def _open_url(self, url: str, browser: str = "") -> OSActionResult:
         cleaned = url.strip()
         if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
             return OSActionResult(ok=False, message=f"URL inválida: {url}")
 
         parsed = urllib.parse.urlparse(cleaned)
         scheme = parsed.scheme.lower()
-        if scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+        if not is_valid_http_url(cleaned):
             return OSActionResult(
                 ok=False,
                 message=f"Solo se permiten URLs http o https válidas: {cleaned}",
             )
+
+        raw_browser = str(browser or "").strip()
+        if raw_browser:
+            canonical_browser = resolve_browser_alias(raw_browser)
+            if canonical_browser != "":
+                lookup_key = canonical_browser if canonical_browser is not None else raw_browser
+                browser_display = get_browser_display_name(lookup_key)
+                exe_path = (
+                    self._resolve_browser_executable(canonical_browser)
+                    if canonical_browser is not None
+                    else None
+                )
+                if exe_path:
+                    self._popen_fn([exe_path, cleaned])
+                    return OSActionResult(
+                        ok=True,
+                        message=f"Abriendo en {browser_display}.",
+                        data={
+                            "url": cleaned,
+                            "scheme": scheme,
+                            "host": parsed.hostname,
+                            "browser": lookup_key,
+                            "executable": exe_path,
+                        },
+                    )
+                self._webbrowser_open_fn(cleaned)
+                return OSActionResult(
+                    ok=True,
+                    message=(
+                        f"No encontré {browser_display} instalado; "
+                        "lo abrí en tu navegador predeterminado."
+                    ),
+                    data={
+                        "url": cleaned,
+                        "scheme": scheme,
+                        "host": parsed.hostname,
+                        "browser": lookup_key,
+                        "browser_fallback": True,
+                    },
+                )
 
         self._webbrowser_open_fn(cleaned)
         return OSActionResult(

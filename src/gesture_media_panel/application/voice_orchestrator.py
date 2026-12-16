@@ -34,6 +34,7 @@ from gesture_media_panel.domain.voice_router import (
     FastIntentRouter,
     parse_confirmation_reply,
 )
+from gesture_media_panel.domain.web_catalog import has_alphanumeric
 from gesture_media_panel.ports.audio import AudioController
 from gesture_media_panel.ports.os_control import OSActionExecutorPort, WakeWordListenerPort
 from gesture_media_panel.ports.voice import (
@@ -550,7 +551,11 @@ class VoiceOrchestrator:
                 float(result.latency_ms),
             )
 
-            if not result.text or not result.text.strip():
+            if not result.text or not has_alphanumeric(result.text):
+                logger.info(
+                    "Ignoring empty or punctuation-only voice transcript: %r",
+                    result.text,
+                )
                 next_state = (
                     VoiceState.AWAITING_CONFIRMATION
                     if source == "confirmation"
@@ -646,6 +651,24 @@ class VoiceOrchestrator:
             cfg = self._config
             was_awaiting = self._state == VoiceState.AWAITING_CONFIRMATION
         voice_cfg = cfg.voice
+
+        # 0. Ignore empty or punctuation-only transcripts (e.g. ".", "...", "?")
+        if not has_alphanumeric(text):
+            logger.info("Ignoring empty or punctuation-only transcript: %r", text)
+            action = self._record_and_publish_action(
+                VoiceActionEvent(
+                    transcript=text,
+                    tool_name="none",
+                    risk=ActionRisk.SAFE,
+                    status="unmatched",
+                    summary="Empty or punctuation-only transcript ignored",
+                    timestamp_ms=now_ms,
+                    detail="empty_transcript",
+                )
+            )
+            if self._policy.get_pending(now_ms) is None:
+                self._transition_state(self._idle_or_wake_state(), detail="empty_transcript")
+            return action
 
         # 1. Check pending confirmation first
         pending = self._policy.get_pending(now_ms)
@@ -1096,6 +1119,8 @@ class VoiceOrchestrator:
                 and cleaned_detail
                 and cleaned_detail.lower() not in stub_media_details
             ):
+                return cleaned_detail
+            if tool_name in {"open_url", "open_app"} and cleaned_detail.startswith("No encontré "):
                 return cleaned_detail
 
         generic_query_placeholders = {
@@ -1556,7 +1581,7 @@ class VoiceOrchestrator:
 
     def _on_numbana_inline_command(self, command_text: str, full_transcript: str) -> None:
         cleaned = str(command_text or "").strip()
-        if not cleaned:
+        if not cleaned or not has_alphanumeric(cleaned):
             return
         with self._state_lock:
             if not self._config.voice.enabled:

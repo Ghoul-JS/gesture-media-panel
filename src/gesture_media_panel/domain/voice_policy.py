@@ -7,6 +7,7 @@ from types import MappingProxyType
 from typing import Literal
 
 from gesture_media_panel.domain.voice_models import ActionPlan, ActionRisk
+from gesture_media_panel.domain.web_catalog import is_valid_http_url
 
 _RISK_SEVERITY: Mapping[ActionRisk, int] = MappingProxyType(
     {
@@ -92,6 +93,15 @@ class RiskPolicyEngine:
                     and _RISK_SEVERITY[ActionRisk.CONFIRM] > _RISK_SEVERITY[canonical_risk]
                 ):
                     canonical_risk = ActionRisk.CONFIRM
+            elif call.tool_name == "open_url":
+                raw_url = str(call.args.get("url", "")).strip()
+                raw_browser = call.args.get("browser", "")
+                browser_ok = raw_browser is None or (
+                    isinstance(raw_browser, str)
+                    and not any(ord(ch) < 32 for ch in raw_browser)
+                )
+                if not is_valid_http_url(raw_url) or not browser_ok:
+                    canonical_risk = ActionRisk.BLOCKED
             effective_risk = (
                 canonical_risk
                 if _RISK_SEVERITY[canonical_risk] >= _RISK_SEVERITY[call.risk]

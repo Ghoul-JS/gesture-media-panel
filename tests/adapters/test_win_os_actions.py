@@ -955,6 +955,108 @@ def test_open_url_valid_http_https_and_rejects_unsafe_schemes() -> None:
     assert len(opened) == count_before
 
 
+def test_open_url_browser_targeted_launch_missing_fallback_and_scheme_guard() -> None:
+    popen_calls: list[tuple[list[str], dict[str, Any]]] = []
+    default_opened: list[str] = []
+
+    def fake_browser_resolver(browser: str) -> str | None:
+        if browser in {"opera", "opera gx"}:
+            return r"C:\Users\Test\AppData\Local\Programs\Opera GX\opera.exe"
+        return None
+
+    executor = Win32OSActionExecutor(
+        popen_fn=lambda cmd, **kw: popen_calls.append((list(cmd), kw)),
+        webbrowser_open_fn=default_opened.append,
+        browser_resolver_fn=fake_browser_resolver,
+    )
+
+    # 1. Installed browser launches [exe, url] directly with shell=False
+    res_opera = executor.execute_tool(
+        "open_url",
+        {"url": "https://web.telegram.org", "browser": "opera"},
+    )
+    assert res_opera.ok is True
+    assert res_opera.message == "Abriendo en Opera."
+    assert popen_calls == [
+        (
+            [r"C:\Users\Test\AppData\Local\Programs\Opera GX\opera.exe", "https://web.telegram.org"],
+            {},
+        )
+    ]
+    assert popen_calls[-1][1].get("shell") is not True
+    assert default_opened == []
+
+    # 2. Missing browser falls back gracefully to default OS browser
+    res_firefox = executor.execute_tool(
+        "open_url",
+        {"url": "https://web.telegram.org", "browser": "firefox"},
+    )
+    assert res_firefox.ok is True
+    assert res_firefox.data["browser_fallback"] is True
+    assert "No encontré Firefox instalado" in res_firefox.message
+    assert default_opened == ["https://web.telegram.org"]
+
+    # 3. Generic browser alias ("cualquier navegador") uses default OS browser cleanly
+    res_any = executor.open_url("https://github.com", browser="cualquier navegador")
+    assert res_any.ok is True
+    assert default_opened[-1] == "https://github.com"
+
+    # 4. Non-http(s) URL is still rejected even when browser="opera"
+    popen_count = len(popen_calls)
+    default_count = len(default_opened)
+    for bad in ("file:///C:/Windows/win.ini", "javascript:alert(1)", "ftp://example.com/a"):
+        res_bad = executor.open_url(bad, browser="opera")
+        assert res_bad.ok is False
+    assert len(popen_calls) == popen_count
+    assert len(default_opened) == default_count
+
+
+def test_open_app_web_fallback_desktop_priority_and_defensive_browser_split(
+    tmp_path: Path,
+) -> None:
+    popen_calls: list[list[str]] = []
+    default_opened: list[str] = []
+
+    executor = Win32OSActionExecutor(
+        popen_fn=lambda cmd, **_kw: popen_calls.append(list(cmd)),
+        webbrowser_open_fn=default_opened.append,
+        start_menu_dirs=[tmp_path],
+        which_fn=lambda _name: None,
+        browser_resolver_fn=lambda b: r"C:\Apps\opera.exe" if b == "opera" else None,
+    )
+
+    # 1. Desktop Telegram not installed -> smart fallback to Telegram Web
+    res_tg = executor.execute_tool("open_app", {"app_name": "Telegram"})
+    assert res_tg.ok is True
+    assert res_tg.data["source"] == "web_fallback"
+    assert res_tg.data["url"] == "https://web.telegram.org"
+    assert default_opened == ["https://web.telegram.org"]
+    assert "No encontré la app de escritorio de Telegram" in res_tg.message
+
+    # 2. Defensive split if open_app ever receives "telegram en opera"
+    res_split = executor.execute_tool("open_app", {"app_name": "telegram en opera"})
+    assert res_split.ok is True
+    assert popen_calls[-1] == [r"C:\Apps\opera.exe", "https://web.telegram.org"]
+
+    # 3. If Telegram Desktop IS installed, desktop app still takes priority over web fallback
+    programs = tmp_path / "Programs"
+    programs.mkdir()
+    tg_lnk = programs / "Telegram Desktop.lnk"
+    tg_lnk.write_bytes(b"lnk")
+    started: list[str] = []
+    desktop_opened: list[str] = []
+    desktop_exec = Win32OSActionExecutor(
+        startfile_fn=started.append,
+        webbrowser_open_fn=desktop_opened.append,
+        start_menu_dirs=[programs],
+        which_fn=lambda _name: None,
+    )
+    res_desktop = desktop_exec.open_app("Telegram")
+    assert res_desktop.ok is True
+    assert Path(started[-1]) == tg_lnk
+    assert desktop_opened == []
+
+
 # ---------------------------------------------------------------------------
 # Phase 2: open_folder
 # ---------------------------------------------------------------------------

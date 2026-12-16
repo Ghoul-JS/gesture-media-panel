@@ -939,6 +939,59 @@ class TestFastIntentRouter:
         assert plan.spoken_response == "Cancelado."
 
     @pytest.mark.parametrize(
+        ("transcript", "expected_url", "expected_browser"),
+        [
+            ("Abre Telegram en Opera.", "https://web.telegram.org", "opera"),
+            ("Abre Telegram en Opera GX.", "https://web.telegram.org", "opera gx"),
+            ("Abre Telegram en Google.", "https://web.telegram.org", "chrome"),
+            ("Abre WhatsApp en Chrome.", "https://web.whatsapp.com", "chrome"),
+            ("Abre YouTube en Edge.", "https://www.youtube.com", "edge"),
+            ("Abre Discord en Firefox.", "https://discord.com/app", "firefox"),
+            ("Abre Telegram en cualquier navegador.", "https://web.telegram.org", ""),
+            ("Abre Spotify en Opera.", "https://open.spotify.com", "opera"),
+            ("Abre telegram.org en Opera.", "https://telegram.org", "opera"),
+            ("Abre https://web.telegram.org en Brave", "https://web.telegram.org", "brave"),
+            ("Ve a GitHub en Opera.", "https://github.com", "opera"),
+            ("Entra a Gmail en Google Chrome.", "https://mail.google.com", "chrome"),
+            ("Pon YouTube en Opera.", "https://www.youtube.com", "opera"),
+        ],
+    )
+    def test_open_url_in_specific_browser(
+        self,
+        router: FastIntentRouter,
+        transcript: str,
+        expected_url: str,
+        expected_browser: str,
+    ) -> None:
+        plan = router.route(transcript)
+        assert plan is not None
+        assert plan.source == "fast_router"
+        assert len(plan.calls) == 1
+        call = plan.calls[0]
+        assert call.tool_name == "open_url"
+        assert call.risk is ActionRisk.SAFE
+        assert call.args == {"url": expected_url, "browser": expected_browser}
+
+    def test_open_unknown_site_in_browser_falls_through_to_llm_and_plain_apps_stay_open_app(
+        self,
+        router: FastIntentRouter,
+    ) -> None:
+        # Unknown site + recognized browser must NOT be swallowed by open_app("cuevana en opera")
+        assert router.route("Abre Cuevana en Opera.") is None
+        assert router.route("Abre un sitio raro en Chrome") is None
+
+        # Plain "abre Spotify" and "abre Telegram" keep open_app so desktop is tried first
+        spotify_plan = router.route("Abre Spotify.")
+        assert spotify_plan is not None
+        assert spotify_plan.calls[0].tool_name == "open_app"
+        assert spotify_plan.calls[0].args == {"app_name": "spotify"}
+
+        telegram_plan = router.route("Abre Telegram.")
+        assert telegram_plan is not None
+        assert telegram_plan.calls[0].tool_name == "open_app"
+        assert telegram_plan.calls[0].args == {"app_name": "telegram"}
+
+    @pytest.mark.parametrize(
         "transcript",
         [
             "",

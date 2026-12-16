@@ -7,6 +7,11 @@ import unicodedata
 from typing import Literal
 
 from gesture_media_panel.domain.voice_models import ActionPlan, ActionRisk, ToolCall
+from gesture_media_panel.domain.web_catalog import (
+    get_browser_display_name,
+    resolve_web_target,
+    split_target_and_browser,
+)
 
 _NON_WORD_RE = re.compile(r"[^\w\s.]", re.ASCII)
 _NON_DECIMAL_DOT_RE = re.compile(r"(?<!\d)\.(?!\d)|\.(?!\d)|(?<!\d)\.")
@@ -275,7 +280,21 @@ _TRACK_NAV_GUARD_RE = re.compile(
 )
 
 # --- Open / Close app patterns ---
-_OPEN_APP_RE = re.compile(r"^(?:abri|abre|abrir|abrime|lanza|lanzar|open|launch)\s+(?P<app>.+)$")
+_OPEN_IN_BROWSER_STRICT_RE = re.compile(
+    r"^\s*(?:(?:por\s+favor|please)[,\s]+)?"
+    r"(?:abr[ií]|abre|abrir|[aá]breme|abrime|inicia|iniciar|lanza|lanzar|"
+    r"ejecuta|ejecutar|entra\s+a|entrar\s+a|ve\s+a|ir\s+a|open|launch)"
+    r"\s+(?P<rest>.+?)\s*$",
+    re.IGNORECASE,
+)
+_OPEN_IN_BROWSER_PON_RE = re.compile(
+    r"^\s*(?:(?:por\s+favor|please)[,\s]+)?"
+    r"(?:pon(?:e|é|er)?)\s+(?P<rest>.+?)\s*$",
+    re.IGNORECASE,
+)
+_OPEN_APP_RE = re.compile(
+    r"^(?:abri|abre|abrir|abrime|abreme|lanza|lanzar|open|launch)\s+(?P<app>.+)$"
+)
 _CLOSE_APP_RE = re.compile(
     r"^(?:cerra|cierra|cerrar|cerrame|mata|matar|termina|terminar|close|quit|exit|kill)"
     r"\s+(?P<app>.+)$"
@@ -367,6 +386,7 @@ _OPEN_URL_MAP: dict[str, tuple[str, str]] = {
     "chat gpt": ("https://chatgpt.com", "ChatGPT"),
     "gmail": ("https://mail.google.com", "Gmail"),
     "whatsapp web": ("https://web.whatsapp.com", "WhatsApp Web"),
+    "telegram web": ("https://web.telegram.org", "Telegram Web"),
     "youtube": ("https://www.youtube.com", "YouTube"),
     "twitch": ("https://www.twitch.tv", "Twitch"),
     "netflix": ("https://www.netflix.com", "Netflix"),
@@ -924,7 +944,12 @@ class FastIntentRouter:
         if search_plan is not None:
             return search_plan
 
-        # 13. Window management (minimize_all, snap, maximize, minimize, focus)
+        # 13b. Browser-targeted open_url ("abre <target> en <browser>")
+        browser_handled, browser_url_plan = self._match_open_in_browser(transcript)
+        if browser_handled:
+            return browser_url_plan
+
+        # 14. Window management (minimize_all, snap, maximize, minimize, focus)
         window_plan = self._match_window_action(transcript, norm)
         if window_plan is not None:
             return window_plan
@@ -1468,6 +1493,84 @@ class FastIntentRouter:
                     spoken_response=spoken,
                 )
         return None
+
+    def _build_browser_open_url_plan(
+        self,
+        transcript: str,
+        *,
+        url: str,
+        label: str,
+        browser: str,
+    ) -> ActionPlan:
+        if browser:
+            browser_label = get_browser_display_name(browser)
+            summary = f"Abrir {label} en {browser_label}"
+            spoken = f"Abriendo {label} en {browser_label}."
+        else:
+            summary = f"Abrir {label}"
+            spoken = f"Abriendo {label}."
+        call = ToolCall(
+            tool_name="open_url",
+            args={"url": url, "browser": browser},
+            risk=ActionRisk.SAFE,
+            summary=summary,
+        )
+        return ActionPlan(
+            source="fast_router",
+            transcript=transcript,
+            calls=(call,),
+            spoken_response=spoken,
+        )
+
+    def _match_open_in_browser(self, transcript: str) -> tuple[bool, ActionPlan | None]:
+        """Match '<open-verb> <target> en <browser>' before window/open_app rules.
+
+        Returns (True, plan) when a known web target/domain matched, (True, None) when a
+        strict open verb targeted an unknown site in a recognized browser (delegating to LLM
+        instead of swallowing into open_app), or (False, None) otherwise.
+        """
+        cleaned = _TRAILING_POLITE_RAW_RE.sub("", transcript).strip()
+        if not cleaned:
+            return (False, None)
+
+        strict_match = _OPEN_IN_BROWSER_STRICT_RE.match(cleaned)
+        if strict_match is not None:
+            split = split_target_and_browser(strict_match.group("rest"))
+            if split is not None:
+                raw_target, canonical_browser = split
+                resolved = resolve_web_target(raw_target, allow_spotify=True)
+                if resolved is not None:
+                    url, label = resolved
+                    return (
+                        True,
+                        self._build_browser_open_url_plan(
+                            transcript,
+                            url=url,
+                            label=label,
+                            browser=canonical_browser,
+                        ),
+                    )
+                return (True, None)
+
+        pon_match = _OPEN_IN_BROWSER_PON_RE.match(cleaned)
+        if pon_match is not None:
+            split = split_target_and_browser(pon_match.group("rest"))
+            if split is not None:
+                raw_target, canonical_browser = split
+                resolved = resolve_web_target(raw_target, allow_spotify=True)
+                if resolved is not None:
+                    url, label = resolved
+                    return (
+                        True,
+                        self._build_browser_open_url_plan(
+                            transcript,
+                            url=url,
+                            label=label,
+                            browser=canonical_browser,
+                        ),
+                    )
+
+        return (False, None)
 
     def _match_open_url(self, transcript: str, norm: str) -> ActionPlan | None:
         cleaned = _strip_polite(norm)

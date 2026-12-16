@@ -333,6 +333,35 @@ class TestRiskPolicyEnginePlanEvaluation:
         )
         assert engine.evaluate_plan(plan) is ActionRisk.BLOCKED
 
+    def test_open_url_policy_allows_valid_http_https_with_browser_and_blocks_unsafe_schemes(
+        self,
+    ) -> None:
+        engine = RiskPolicyEngine()
+        safe_plan = _make_plan(
+            _make_call(
+                "open_url",
+                ActionRisk.SAFE,
+                args={"url": "https://web.telegram.org", "browser": "opera"},
+            )
+        )
+        assert engine.evaluate_plan(safe_plan) is ActionRisk.SAFE
+
+        for bad_url in (
+            "file:///C:/Windows/System32/cmd.exe",
+            "javascript:alert(1)",
+            "ftp://example.com/archive.zip",
+            "ms-settings:",
+            "",
+        ):
+            bad_plan = _make_plan(
+                _make_call(
+                    "open_url",
+                    ActionRisk.SAFE,
+                    args={"url": bad_url, "browser": "opera"},
+                )
+            )
+            assert engine.evaluate_plan(bad_plan) is ActionRisk.BLOCKED
+
     def test_all_safe_multi_step_plan_is_safe(self) -> None:
         engine = RiskPolicyEngine()
         plan = _make_plan(

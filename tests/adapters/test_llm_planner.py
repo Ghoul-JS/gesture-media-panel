@@ -12,6 +12,7 @@ import pytest
 
 from gesture_media_panel.adapters.voice.llm_planner import (
     OPENAI_TOOLS_SCHEMA,
+    SYSTEM_PROMPT,
     OpenAICompatibleIntentPlanner,
 )
 from gesture_media_panel.domain.voice_models import ActionRisk
@@ -499,3 +500,46 @@ class TestOpenAICompatibleIntentPlannerPlanning:
 
         planner = OpenAICompatibleIntentPlanner(api_key="gsk_test", opener_fn=failing_opener)
         assert planner.plan("abrí opera y bajá el volumen") is None
+
+    def test_open_url_schema_supports_optional_browser_and_prompt_guides_browser_targeting(
+        self,
+    ) -> None:
+        open_url_tools = [t for t in OPENAI_TOOLS_SCHEMA if t["function"]["name"] == "open_url"]
+        assert len(open_url_tools) == 1
+        params = open_url_tools[0]["function"]["parameters"]
+        assert "url" in params["properties"]
+        assert "browser" in params["properties"]
+        assert params["required"] == ["url"]
+        assert "opera" in params["properties"]["browser"]["description"].lower()
+
+        assert "open_url" in SYSTEM_PROMPT
+        assert "browser=" in SYSTEM_PROMPT
+        assert "chrome" in SYSTEM_PROMPT.lower()
+
+        def opener(_req: urllib.request.Request, *, timeout: float) -> _FakeHTTPResponse:
+            return _FakeHTTPResponse(
+                _chat_completion_payload(
+                    tool_calls=[
+                        {
+                            "id": "call_url_opera",
+                            "type": "function",
+                            "function": {
+                                "name": "open_url",
+                                "arguments": json.dumps(
+                                    {"url": "https://github.com", "browser": "opera"}
+                                ),
+                            },
+                        }
+                    ],
+                    content="Abriendo GitHub en Opera.",
+                )
+            )
+
+        planner = OpenAICompatibleIntentPlanner(api_key="gsk_test", opener_fn=opener)
+        plan = planner.plan("Ahora hay Github en Opera.")
+        assert plan is not None
+        assert len(plan.calls) == 1
+        assert plan.calls[0].tool_name == "open_url"
+        assert plan.calls[0].args == {"url": "https://github.com", "browser": "opera"}
+        assert plan.calls[0].risk is ActionRisk.SAFE
+        assert "opera" in plan.calls[0].summary.lower()

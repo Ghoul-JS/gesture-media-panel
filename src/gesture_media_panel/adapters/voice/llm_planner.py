@@ -49,6 +49,12 @@ SYSTEM_PROMPT: str = (
     "En play_media, pasa un query limpio solo con la canción y/o el artista "
     "(ej. 'Deathcrush Mayhem'), sin palabras de relleno como 'la canción', 'el tema', "
     "'el video' ni conectores innecesarios como 'de', 'por' o 'by' entre canción y artista. "
+    "Cuando el usuario pida abrir cualquier aplicación web o sitio en un navegador específico "
+    "(ej. 'abre Telegram en Opera', 'abre GitHub en Opera', 'abre WhatsApp en Chrome', "
+    "'abre YouTube en Google', 'abre X en Edge'), llama SIEMPRE a open_url con "
+    "url='https://...' y browser='<navegador>' (nota: 'en Google' como navegador destino "
+    "significa browser='chrome'); NUNCA llames solo a open_app('Opera') ni abras el "
+    "navegador vacío. "
     "Si el usuario dice solo 'cancelar', 'cancela', 'olvídalo', 'nada' o 'no importa' sin una "
     "acción pendiente, responde brevemente (ej. 'Listo, cancelado.') sin invocar herramientas. "
     "Si el usuario te saluda, conversa o hace una pregunta general que no requiere herramientas, "
@@ -341,11 +347,24 @@ OPENAI_TOOLS_SCHEMA: tuple[dict[str, Any], ...] = (
     ),
     _tool_def(
         "open_url",
-        "Abre una dirección web (URL https://...) en el navegador predeterminado.",
+        (
+            "Abre una dirección web (URL http:// o https://) en el navegador predeterminado "
+            "o en un navegador específico."
+        ),
         {
             "url": {
                 "type": "string",
-                "description": "URL completa a abrir (por ejemplo 'https://github.com').",
+                "description": (
+                    "URL completa a abrir (por ejemplo 'https://github.com' o "
+                    "'https://web.telegram.org')."
+                ),
+            },
+            "browser": {
+                "type": "string",
+                "description": (
+                    "Navegador opcional donde abrir la URL (ej. 'opera', 'opera gx', "
+                    "'chrome', 'edge', 'firefox', 'brave'). Omitir para usar el predeterminado."
+                ),
             },
         },
         required=["url"],
@@ -489,6 +508,9 @@ def _summarize_tool_call(tool_name: str, args: Mapping[str, Any]) -> str:
     if tool_name == "press_hotkey":
         return f"Atajo de teclado: {args.get('keys', '')}"
     if tool_name == "open_url":
+        browser = str(args.get("browser") or "").strip()
+        if browser:
+            return f"Abrir URL: {args.get('url', '')} en {browser}"
         return f"Abrir URL: {args.get('url', '')}"
     if tool_name == "open_folder":
         return f"Abrir carpeta: {args.get('folder', '')}"
