@@ -7,14 +7,22 @@ import contextlib
 import logging
 import os
 import signal
+import subprocess
+import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-from gesture_media_panel.runtime_guard import ensure_supported_python
+from gesture_media_panel.runtime_guard import (
+    ensure_stdio_streams as _ensure_stdio_streams,
+)
+from gesture_media_panel.runtime_guard import (
+    ensure_supported_python,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,12 +48,40 @@ def configure_mplconfigdir(*, app_data_dir: Path | None = None) -> Path:
 
 
 def _configure_logging(level_name: str) -> None:
+    _ensure_stdio_streams()
     level = getattr(logging, level_name.upper(), logging.INFO)
     logging.basicConfig(
         level=level,
         format="%(asctime)s [%(levelname)s] %(threadName)s %(name)s: %(message)s",
         datefmt="%H:%M:%S",
     )
+
+
+def _build_bubble_worker_command(host: str, port: int) -> list[str]:
+    """Build subprocess command to launch the isolated PySide6 floating bubble worker."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--worker-bubble", "--host", host, "--port", str(port)]
+    return [
+        sys.executable,
+        "-m",
+        "gesture_media_panel.adapters.desktop.numbana_bubble",
+        "--host",
+        host,
+        "--port",
+        str(port),
+    ]
+
+
+def _build_bubble_worker_env() -> dict[str, str]:
+    """Build environment for the isolated PySide6 bubble worker subprocess."""
+    env = os.environ.copy()
+    if not getattr(sys, "frozen", False):
+        package_root = str(Path(__file__).resolve().parents[1])
+        existing_pythonpath = env.get("PYTHONPATH", "")
+        parts = [p for p in existing_pythonpath.split(os.pathsep) if p]
+        if package_root not in parts:
+            env["PYTHONPATH"] = os.pathsep.join([package_root, *parts]) if parts else package_root
+    return env
 
 
 class ApplicationRuntime:
@@ -64,8 +100,10 @@ class ApplicationRuntime:
         tray_adapter: Any | None = None,
         now_playing_provider: Any | None = None,
         smtc_scrub_worker: Any | None = None,
+        config: Any | None = None,
         shutdown_event: threading.Event | None = None,
         now_playing_poll_interval_s: float = 2.0,
+        bubble_popen_fn: Callable[..., Any] | None = None,
     ) -> None:
         self.config_repository = config_repository
         self.telemetry_hub = telemetry_hub
@@ -77,14 +115,19 @@ class ApplicationRuntime:
         self.tray_adapter = tray_adapter
         self.now_playing_provider = now_playing_provider
         self.smtc_scrub_worker = smtc_scrub_worker
+        self.config = config
         self.shutdown_event = shutdown_event or threading.Event()
         self._now_playing_poll_interval_s = max(0.5, float(now_playing_poll_interval_s))
+        self._bubble_popen_fn: Callable[..., Any] = bubble_popen_fn or subprocess.Popen
 
         self._lock = threading.Lock()
         self._started: bool = False
         self._shutting_down: bool = False
+        self._bound_port: int | None = None
         self._now_playing_thread: threading.Thread | None = None
         self._shutdown_thread: threading.Thread | None = None
+        self._bubble_process: Any | None = None
+        self._bubble_monitor_thread: threading.Thread | None = None
 
     @property
     def is_started(self) -> bool:
@@ -109,6 +152,8 @@ class ApplicationRuntime:
             ):
                 self.smtc_scrub_worker.start()
             bound_port = self.uvicorn_runner.start()
+            if isinstance(bound_port, int):
+                self._bound_port = bound_port
             if self.tray_adapter is not None and isinstance(bound_port, int):
                 set_url = getattr(self.tray_adapter, "set_panel_url", None)
                 if callable(set_url):
@@ -170,6 +215,9 @@ class ApplicationRuntime:
         start_s = time.monotonic()
         self.shutdown_event.set()
 
+        # 0. Terminate isolated PySide6 bubble subprocess immediately (no orphans)
+        self._stop_bubble_process(timeout_s=step_timeout_s)
+
         # 1. Stop VisionWorker first (releases hardware webcam via cap.release() & closes tracker)
         self._safe_call(
             "VisionOrchestrator.stop",
@@ -215,13 +263,112 @@ class ApplicationRuntime:
         logger.info("Gesture Media Panel shutdown completed in %.3fs.", elapsed_s)
         return elapsed_s
 
-    def run_blocking(self, *, headless: bool = False) -> int:
-        """Start workers, then block on Main Thread (pystray loop or headless wait)."""
-        self.start()
+    def _resolve_bubble_endpoint(self) -> tuple[str, int]:
+        raw_url = getattr(self.uvicorn_runner, "url", None)
+        parsed = urlparse(raw_url) if isinstance(raw_url, str) and raw_url.strip() else None
+
+        raw_host = getattr(self.uvicorn_runner, "host", None)
+        if isinstance(raw_host, str) and raw_host.strip():
+            host = raw_host.strip()
+        elif parsed is not None and parsed.hostname:
+            host = parsed.hostname
+        elif self.config is not None and getattr(self.config, "host", None):
+            host = str(self.config.host)
+        else:
+            host = "127.0.0.1"
+
+        runner_port = getattr(self.uvicorn_runner, "port", None)
+        if isinstance(self._bound_port, int):
+            port = self._bound_port
+        elif isinstance(runner_port, int):
+            port = runner_port
+        elif parsed is not None and isinstance(parsed.port, int):
+            port = parsed.port
+        elif self.config is not None and getattr(self.config, "port", None) is not None:
+            port = int(self.config.port)
+        else:
+            port = 8765
+
+        return host, port
+
+    def _start_bubble_process(self) -> Any:
+        host, port = self._resolve_bubble_endpoint()
+        cmd = _build_bubble_worker_command(host, port)
+        popen_kwargs: dict[str, Any] = {"env": _build_bubble_worker_env()}
+        if sys.platform == "win32":
+            create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if create_no_window:
+                popen_kwargs["creationflags"] = create_no_window
+
+        proc = self._bubble_popen_fn(cmd, **popen_kwargs)
+        self._bubble_process = proc
+
+        monitor = threading.Thread(
+            target=self._monitor_bubble_process,
+            args=(proc,),
+            name="BubbleProcessMonitor",
+            daemon=True,
+        )
+        self._bubble_monitor_thread = monitor
+        monitor.start()
+        return proc
+
+    def _monitor_bubble_process(self, proc: Any) -> None:
         try:
+            rc = proc.wait()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Bubble process monitor wait interrupted: %s", exc)
+            return
+
+        if rc == 0 and not self.shutdown_event.is_set():
+            logger.info("Numbana bubble exited cleanly (code 0); requesting backend shutdown.")
+            self.request_shutdown()
+        elif rc not in (0, None) and not self.shutdown_event.is_set():
+            logger.warning("Numbana bubble subprocess exited unexpectedly with code %s.", rc)
+
+    def _stop_bubble_process(self, *, timeout_s: float = 1.0) -> None:
+        proc = self._bubble_process
+        self._bubble_process = None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=timeout_s)
+                    except Exception:  # noqa: BLE001
+                        with contextlib.suppress(Exception):
+                            proc.kill()
+                        with contextlib.suppress(Exception):
+                            proc.wait(timeout=0.5)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Ignoring error stopping bubble subprocess: %s", exc)
+
+        monitor = self._bubble_monitor_thread
+        self._bubble_monitor_thread = None
+        if (
+            monitor is not None
+            and monitor.is_alive()
+            and monitor is not threading.current_thread()
+        ):
+            monitor.join(timeout=0.5)
+
+    def run_blocking(
+        self,
+        *,
+        headless: bool = False,
+        use_bubble: bool = False,
+    ) -> int:
+        """Start workers, optional isolated bubble subprocess, then block on Main Thread."""
+        self.start()
+        exit_code = 0
+        try:
+            if use_bubble:
+                self._start_bubble_process()
+
             if headless or self.tray_adapter is None:
                 logger.info(
-                    "Running in headless mode on %s (Ctrl+C to stop).",
+                    "Running in %s mode on %s (Ctrl+C to stop).",
+                    "bubble+headless" if use_bubble else "headless",
                     getattr(self.uvicorn_runner, "url", "http://127.0.0.1:8765/"),
                 )
                 while not self.shutdown_event.is_set():
@@ -235,7 +382,7 @@ class ApplicationRuntime:
             st = self._shutdown_thread
             if st is not None and st.is_alive() and st is not threading.current_thread():
                 st.join(timeout=2.5)
-        return 0
+        return exit_code
 
     @staticmethod
     def _safe_call(name: str, fn: Any, **kwargs: Any) -> None:
@@ -274,11 +421,13 @@ def build_application_runtime(
     )
     from gesture_media_panel.adapters.voice import (
         ChimePlayer,
+        ContinuousNumbanaListener,
         GroqWhisperSTT,
         HybridSpeechToText,
         OpenAICompatibleIntentPlanner,
         create_audio_capture,
         create_speech_to_text,
+        create_tts_engine,
         create_wakeword_listener,
     )
     from gesture_media_panel.adapters.web import (
@@ -350,7 +499,11 @@ def build_application_runtime(
         start_paused=start_paused,
     )
 
-    audio_capture = create_audio_capture(device=config.voice.input_device)
+    audio_capture = create_audio_capture(
+        device=config.voice.input_device,
+        rms_threshold=config.voice.mic_rms_threshold,
+        pre_gain=config.voice.mic_gain,
+    )
     local_stt = create_speech_to_text(model_size=config.voice.whisper_model)
     groq_stt = GroqWhisperSTT(
         api_key=config.voice.groq_api_key,
@@ -371,7 +524,28 @@ def build_application_runtime(
     )
     wakeword_listener = create_wakeword_listener(
         wake_word=config.voice.wake_word,
+        threshold=config.voice.wake_word_threshold,
+        pre_gain=config.voice.mic_gain,
         device=config.voice.input_device,
+    )
+    voice_orchestrator_holder: list[VoiceOrchestrator] = []
+
+    def _on_tts_speaking_changed(speaking: bool) -> None:
+        if voice_orchestrator_holder:
+            voice_orchestrator_holder[0].on_tts_speaking_changed(speaking)
+
+    tts_engine = create_tts_engine(
+        voice=config.voice.tts_voice,
+        enabled=config.voice.tts_enabled,
+        on_speaking_changed=_on_tts_speaking_changed,
+    )
+    numbana_listener = ContinuousNumbanaListener(
+        stt=local_stt,
+        assistant_name=config.voice.assistant_name,
+        device=config.voice.input_device,
+        rms_threshold=config.voice.mic_rms_threshold,
+        pre_gain=config.voice.mic_gain,
+        language=config.voice.language,
     )
 
     def _on_timer_finished(label: str) -> None:
@@ -389,6 +563,8 @@ def build_application_runtime(
     os_executor = Win32OSActionExecutor(
         on_timer_finished=_on_timer_finished,
         chime_fn=chime_player.play_timer_chime,
+        spotify_client_id=config.voice.spotify_client_id,
+        spotify_client_secret=config.voice.spotify_client_secret,
     )
     voice_orchestrator = VoiceOrchestrator(
         audio_capture=audio_capture,
@@ -401,9 +577,13 @@ def build_application_runtime(
         hotkey_listener=hotkey_listener,
         os_executor=os_executor,
         wakeword_listener=wakeword_listener,
+        numbana_listener=numbana_listener,
+        tts=tts_engine,
         chime_player=chime_player,
         auto_warmup=True,
+        auto_confirm_listen=True,
     )
+    voice_orchestrator_holder.append(voice_orchestrator)
     command_dispatcher.set_voice_trigger(voice_orchestrator.trigger_listen_async)
 
     extension_registry = ExtensionRegistry()
@@ -470,13 +650,14 @@ def build_application_runtime(
         tray_adapter=tray_adapter,
         now_playing_provider=now_playing_provider,
         smtc_scrub_worker=smtc_scrub_worker,
+        config=config,
         shutdown_event=shutdown_event,
     )
     runtime_holder.append(runtime)
     return runtime
 
 
-def _build_arg_parser() -> argparse.ArgumentParser:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gesture-media-panel",
         description="Local Windows hand-gesture media controller (Hexagonal MVP).",
@@ -485,6 +666,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--headless",
         action="store_true",
         help="Run without Windows System Tray icon (useful for diagnostics and CLI sessions).",
+    )
+    parser.add_argument(
+        "--bubble",
+        action="store_true",
+        help="Launch the PySide6 floating Numbana orb and popover UI in an isolated subprocess.",
     )
     parser.add_argument(
         "--port",
@@ -511,6 +697,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_build_arg_parser = build_arg_parser
+
+
 def _install_signal_handlers(runtime: ApplicationRuntime) -> None:
     def _handle_signal(signum: int, _frame: Any) -> None:
         logger.info("Signal %s received; initiating coordinated shutdown.", signum)
@@ -526,8 +715,9 @@ def _install_signal_handlers(runtime: ApplicationRuntime) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Application CLI entrypoint."""
+    _ensure_stdio_streams()
     ensure_supported_python()
-    args = _build_arg_parser().parse_args(argv)
+    args = build_arg_parser().parse_args(argv)
     _configure_logging(args.log_level)
 
     runtime = build_application_runtime(
@@ -537,7 +727,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         auto_port_fallback=args.auto_port_fallback,
     )
     _install_signal_handlers(runtime)
-    return runtime.run_blocking(headless=args.headless)
+    return runtime.run_blocking(headless=args.headless, use_bubble=args.bubble)
 
 
 if __name__ == "__main__":

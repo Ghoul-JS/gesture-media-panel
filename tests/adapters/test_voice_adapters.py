@@ -350,10 +350,13 @@ def test_faster_whisper_stt_lazy_init_segment_joining_and_empty_short_circuit(
     assert transcribe_calls[0]["audio"].dtype == np.float32
     assert transcribe_calls[0]["kwargs"] == {
         "language": "es",
-        "beam_size": 3,
+        "beam_size": 1,
         "initial_prompt": DEFAULT_WHISPER_INITIAL_PROMPT,
         "vad_filter": True,
         "condition_on_previous_text": False,
+        "without_timestamps": True,
+        "no_speech_threshold": 0.6,
+        "max_new_tokens": 64,
     }
 
     # Second transcribe reuses loaded model.
@@ -463,8 +466,26 @@ def test_stt_worker_protocol_loop_transcribe_errors_and_shutdown() -> None:
     assert messages[3]["confidence"] == pytest.approx(expected_conf)
     assert messages[3]["latency_ms"] >= 0.0
     assert len(transcribe_calls) == 2
-    assert transcribe_calls[-1]["kwargs"]["beam_size"] == 3
+    assert transcribe_calls[-1]["kwargs"]["beam_size"] == 1
+    assert transcribe_calls[-1]["kwargs"]["without_timestamps"] is True
+    assert transcribe_calls[-1]["kwargs"]["no_speech_threshold"] == pytest.approx(0.6)
+    assert transcribe_calls[-1]["kwargs"]["max_new_tokens"] == 64
     assert transcribe_calls[-1]["kwargs"]["initial_prompt"] == DEFAULT_WHISPER_INITIAL_PROMPT
+
+    # Verify optional per-request beam_size override in stt_worker JSON request
+    override_resp, override_exit = stt_worker.handle_request(
+        model,
+        {
+            "type": "transcribe",
+            "pcm16_b64": pcm_b64,
+            "sample_rate_hz": 16000,
+            "language": "es",
+            "beam_size": 2,
+        },
+    )
+    assert override_exit is False
+    assert override_resp is not None and override_resp["type"] == "result"
+    assert transcribe_calls[-1]["kwargs"]["beam_size"] == 2
 
 
 def test_faster_whisper_stt_subprocess_mode_transcribe_restart_and_unload(tmp_path: Path) -> None:
@@ -1000,6 +1021,7 @@ def test_sounddevice_capture_uses_native_rate_resamples_normalizes_and_set_devic
     capture = SoundDeviceAudioCapture(
         sd_loader=lambda: FakeSoundDevice(),
         rms_threshold=350.0,
+        pre_gain=1.0,
         adaptive_noise_floor=False,
     )
     capture.set_device("7")
@@ -1016,8 +1038,46 @@ def test_sounddevice_capture_uses_native_rate_resamples_normalizes_and_set_devic
     # Gain normalization boosted quiet 1200 amplitude by capped max_gain=6.0 -> ~7200
     assert int(np.max(np.abs(out_samples))) == pytest.approx(7200, rel=0.05)
 
-    # NullAudioCapture supports set_device as no-op
+    # NullAudioCapture supports set_device and configure as no-op
     NullAudioCapture().set_device("7")
+    NullAudioCapture().configure(device="7", rms_threshold=140.0, pre_gain=1.8)
+
+
+def test_extract_utterance_applies_pre_gain_before_vad_and_sounddevice_configure() -> None:
+    # Quiet laptop speech at amplitude 100 is below 140 threshold without pre-gain,
+    # but crosses 140 cleanly when pre_gain=1.8 is applied BEFORE RMS/VAD (100 * 1.8 = 180).
+    quiet_speech = _make_pcm16_frame(100)
+    silent = _make_pcm16_frame(0)
+    frames = [silent] * 2 + [quiet_speech] * 5 + [silent] * 12
+
+    dropped = extract_utterance_from_frames(
+        frames,
+        frame_ms=30,
+        silence_timeout_ms=300,
+        max_capture_ms=3000,
+        rms_threshold=140.0,
+        pre_gain=1.0,
+    )
+    assert dropped == b""
+
+    captured = extract_utterance_from_frames(
+        frames,
+        frame_ms=30,
+        silence_timeout_ms=300,
+        max_capture_ms=3000,
+        rms_threshold=140.0,
+        pre_gain=1.8,
+    )
+    assert len(captured) > 0
+    captured_samples = np.frombuffer(captured, dtype="<i2")
+    assert int(np.max(np.abs(captured_samples))) == 180
+
+    # Hot configure updates device, rms_threshold, and pre_gain with safe clamping
+    mic = SoundDeviceAudioCapture(sd_loader=lambda: None)
+    mic.configure(device="4", rms_threshold=120.0, pre_gain=2.5)
+    assert mic.device == 4
+    assert mic.rms_threshold == pytest.approx(120.0)
+    assert mic.pre_gain == pytest.approx(2.5)
 
 
 def test_faster_whisper_reconfigure_unloads_and_loads_new_model(tmp_path: Path) -> None:
@@ -1329,3 +1389,168 @@ def test_hybrid_speech_to_text_auto_fallback_local_and_hot_configure(
     # 6. unload always delegates to local
     hybrid.unload()
     assert local.unload_calls == 1
+
+
+def test_groq_stt_429_cooldown_marks_unavailable_and_hybrid_falls_back_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    pcm = _make_pcm16_frame(4000, samples=800)
+    now_s = [100.0]
+    groq_attempts = 0
+    return_429 = True
+
+    def fake_opener(req: Any, timeout: float | None = None) -> _FakeHTTPResponse:
+        nonlocal groq_attempts
+        _ = timeout
+        groq_attempts += 1
+        if return_429:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                429,
+                "Too Many Requests",
+                hdrs={"Retry-After": "45"},  # type: ignore[arg-type]
+                fp=io.BytesIO(b'{"error": {"message": "rate limit exceeded"}}'),
+            )
+        return _FakeHTTPResponse(json.dumps({"text": "groq:recovered", "language": "es"}).encode())
+
+    class LocalFallbackSTT:
+        def __init__(self) -> None:
+            self.is_available = True
+            self.is_loaded = True
+            self.calls = 0
+
+        def load(self, model_name: str) -> None:
+            _ = model_name
+
+        def unload(self) -> None:
+            return None
+
+        def transcribe(
+            self,
+            audio_pcm16: bytes,
+            *,
+            sample_rate_hz: int = 16000,
+            language: str = "es",
+        ) -> TranscriptionResult:
+            _ = (audio_pcm16, sample_rate_hz)
+            self.calls += 1
+            return TranscriptionResult(
+                text=f"local:{self.calls}",
+                language=language,
+                confidence=0.90,
+                latency_ms=12.0,
+            )
+
+    local = LocalFallbackSTT()
+    groq = GroqWhisperSTT(
+        api_key="gsk_live",
+        opener_fn=fake_opener,
+        clock_fn=lambda: now_s[0],
+    )
+    hybrid = HybridSpeechToText(local_stt=local, groq_stt=groq, provider="auto")
+
+    assert groq.is_available is True
+
+    # 1. Primary + fallback both return HTTP 429 -> 45s cooldown & fallback to local Whisper
+    res1 = hybrid.transcribe(pcm, language="es")
+    assert res1.text == "local:1"
+    assert groq_attempts == 2
+    assert groq.is_available is False
+    assert hybrid.is_available is True  # local Whisper is still available
+
+    # 2. Subsequent calls during cooldown skip Groq completely (zero repeated 429 calls)
+    now_s[0] += 20.0
+    assert groq.is_available is False
+    res2 = hybrid.transcribe(pcm, language="es")
+    assert res2.text == "local:2"
+    assert groq_attempts == 2
+
+    # 3. Once Retry-After expires (100 + 45 = 145), Groq becomes available again
+    now_s[0] = 146.0
+    return_429 = False
+    assert groq.is_available is True
+    res3 = hybrid.transcribe(pcm, language="es")
+    assert res3.text == "groq:recovered"
+    assert groq_attempts == 3
+    assert local.calls == 2
+
+
+def test_groq_whisper_stt_429_falls_back_to_whisper_large_v3_before_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    pcm = _make_pcm16_frame(4000, samples=800)
+    now_s = [200.0]
+    requested_models: list[str] = []
+    turbo_limited = True
+
+    def fake_opener(req: Any, timeout: float | None = None) -> _FakeHTTPResponse:
+        _ = timeout
+        fields, _wav = _extract_wav_from_multipart(req.data, req.get_header("Content-type"))
+        model_used = fields["model"]
+        requested_models.append(model_used)
+        if model_used == "whisper-large-v3-turbo" and turbo_limited:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                429,
+                "Too Many Requests",
+                hdrs={"Retry-After": "30"},  # type: ignore[arg-type]
+                fp=io.BytesIO(b'{"error": {"message": "turbo RPD exhausted"}}'),
+            )
+        return _FakeHTTPResponse(
+            json.dumps({"text": f"ok:{model_used}", "language": "es"}).encode("utf-8")
+        )
+
+    class NeverCalledLocalSTT:
+        is_available = True
+        is_loaded = True
+        calls = 0
+
+        def load(self, model_name: str) -> None:
+            _ = model_name
+
+        def unload(self) -> None:
+            return None
+
+        def transcribe(
+            self,
+            audio_pcm16: bytes,
+            *,
+            sample_rate_hz: int = 16000,
+            language: str = "es",
+        ) -> TranscriptionResult:
+            _ = (audio_pcm16, sample_rate_hz, language)
+            self.calls += 1
+            return TranscriptionResult(text="local", language="es", confidence=0.5, latency_ms=1.0)
+
+    local = NeverCalledLocalSTT()
+    groq = GroqWhisperSTT(
+        api_key="gsk_live",
+        model="whisper-large-v3-turbo",
+        opener_fn=fake_opener,
+        clock_fn=lambda: now_s[0],
+    )
+    hybrid = HybridSpeechToText(local_stt=local, groq_stt=groq, provider="auto")
+
+    # 1. Primary turbo gets 429 -> immediately retries whisper-large-v3 and succeeds!
+    res1 = hybrid.transcribe(pcm, language="es")
+    assert res1.text == "ok:whisper-large-v3"
+    assert requested_models == ["whisper-large-v3-turbo", "whisper-large-v3"]
+    assert local.calls == 0
+    assert groq.is_available is True
+
+    # 2. During turbo's 30s cooldown, goes straight to whisper-large-v3 in 1 HTTP call
+    now_s[0] += 10.0
+    res2 = hybrid.transcribe(pcm, language="es")
+    assert res2.text == "ok:whisper-large-v3"
+    assert requested_models == ["whisper-large-v3-turbo", "whisper-large-v3", "whisper-large-v3"]
+    assert local.calls == 0
+
+    # 3. After turbo's cooldown expires (200 + 30 = 230), tries primary turbo again
+    now_s[0] = 235.0
+    turbo_limited = False
+    res3 = hybrid.transcribe(pcm, language="es")
+    assert res3.text == "ok:whisper-large-v3-turbo"
+    assert requested_models[-1] == "whisper-large-v3-turbo"
+    assert local.calls == 0

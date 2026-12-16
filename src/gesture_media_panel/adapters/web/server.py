@@ -13,7 +13,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -152,6 +152,10 @@ def _public_config_dict(config: AppConfig) -> dict[str, Any]:
     if isinstance(voice, dict):
         voice["groq_api_key"] = ""
         voice["groq_api_key_set"] = bool(config.voice.groq_api_key)
+        voice["spotify_client_secret"] = ""
+        voice["spotify_credentials_set"] = bool(
+            config.voice.spotify_client_id and config.voice.spotify_client_secret
+        )
     return data
 
 
@@ -160,6 +164,7 @@ def _default_voice_status(cfg: AppConfig) -> dict[str, Any]:
     return {
         "enabled": False,
         "state": "OFF",
+        "assistant_name": vcfg.assistant_name,
         "stt_available": False,
         "mic_available": False,
         "ptt_hotkey": vcfg.ptt_hotkey,
@@ -169,18 +174,79 @@ def _default_voice_status(cfg: AppConfig) -> dict[str, Any]:
         "groq_api_key_set": bool(
             vcfg.groq_api_key or os.environ.get("GROQ_API_KEY", "").strip()
         ),
+        "spotify_credentials_set": bool(
+            (vcfg.spotify_client_id or os.environ.get("SPOTIFY_CLIENT_ID", "").strip())
+            and (vcfg.spotify_client_secret or os.environ.get("SPOTIFY_CLIENT_SECRET", "").strip())
+        ),
         "input_device": vcfg.input_device,
         "ducking_enabled": bool(vcfg.ducking_enabled),
         "wake_word_enabled": bool(vcfg.wake_word_enabled),
         "wake_word": vcfg.wake_word,
+        "wake_word_mode": vcfg.wake_word_mode,
+        "wake_word_threshold": float(vcfg.wake_word_threshold),
         "wake_word_available": False,
+        "mic_rms_threshold": float(vcfg.mic_rms_threshold),
+        "mic_gain": float(vcfg.mic_gain),
+        "tts_enabled": bool(vcfg.tts_enabled),
+        "tts_voice": vcfg.tts_voice,
+        "tts_available": False,
         "llm_available": False,
         "llm_provider": vcfg.llm_provider,
         "os_actions_available": False,
         "last_transcript": None,
         "last_action": None,
+        "last_reply": "",
         "pending_confirmation": None,
     }
+
+
+_VALID_MODES: frozenset[str] = frozenset({"gestures", "voice", "both", "paused"})
+
+
+def _is_camera_paused(ctx: WebServerContext) -> bool:
+    orch = ctx.vision_orchestrator
+    if orch is None:
+        return True
+    if hasattr(orch, "is_camera_paused"):
+        return bool(orch.is_camera_paused)
+    if hasattr(orch, "is_paused"):
+        return bool(orch.is_paused)
+    return not bool(getattr(orch, "camera_enabled", True))
+
+
+def _resolve_current_mode(
+    ctx: WebServerContext,
+) -> Literal["gestures", "voice", "both", "paused"]:
+    cam_active = not _is_camera_paused(ctx)
+    voice_active = bool(ctx.config.voice.enabled)
+    if cam_active and voice_active:
+        return "both"
+    if cam_active:
+        return "gestures"
+    if voice_active:
+        return "voice"
+    return "paused"
+
+
+def _set_camera_active(ctx: WebServerContext, active: bool) -> None:
+    orch = ctx.vision_orchestrator
+    if orch is None:
+        return
+    if active:
+        resume_camera = getattr(orch, "resume_camera", None)
+        if callable(resume_camera):
+            resume_camera()
+            ctx.broadcast_snapshot()
+        else:
+            ctx.set_camera_enabled(True)
+    else:
+        pause_camera = getattr(orch, "pause_camera", None)
+        if callable(pause_camera):
+            pause_camera()
+            ctx.telemetry_hub.jpeg_slot.wake_all()
+            ctx.broadcast_snapshot()
+        else:
+            ctx.set_camera_enabled(False)
 
 
 def _voice_action_to_dict(event: Any) -> dict[str, Any] | None:
@@ -590,6 +656,7 @@ def create_web_app(
             ctx.now_playing_provider is not None and ctx.now_playing_provider.is_available
         )
         payload: dict[str, Any] = {
+            "mode": _resolve_current_mode(ctx),
             "health": ctx.current_health().value,
             "fsm_state": ctx.current_fsm_state().value,
             "camera_enabled": ctx.is_camera_enabled(),
@@ -606,6 +673,54 @@ def create_web_app(
         if ctx.voice_orchestrator is not None:
             payload["voice"] = ctx.voice_orchestrator.get_status()
         return payload
+
+    @app.get("/api/mode")
+    async def get_mode() -> dict[str, Any]:
+        return {
+            "mode": _resolve_current_mode(ctx),
+            "camera_paused": _is_camera_paused(ctx),
+            "voice_enabled": bool(ctx.config.voice.enabled),
+        }
+
+    @app.post("/api/mode")
+    async def post_mode(request: Request) -> JSONResponse:
+        denied = _check_rest_origin(request, ctx)
+        if denied is not None:
+            return denied
+        try:
+            raw_body = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(status_code=422, content={"detail": f"Invalid JSON body: {exc}"})
+
+        mode = raw_body.get("mode") if isinstance(raw_body, dict) else None
+        if not isinstance(mode, str) or mode not in _VALID_MODES:
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "detail": (
+                        "Field 'mode' must be one of 'gestures', 'voice', 'both', or 'paused'."
+                    )
+                },
+            )
+
+        want_camera = mode in ("gestures", "both")
+        want_voice = mode in ("voice", "both")
+        _set_camera_active(ctx, want_camera)
+
+        cfg = ctx.config
+        if bool(cfg.voice.enabled) != want_voice:
+            updated_voice = replace(cfg.voice, enabled=want_voice)
+            ctx.apply_and_persist_config(replace(cfg, voice=updated_voice))
+
+        resolved = _resolve_current_mode(ctx)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "mode": resolved,
+                "camera_paused": _is_camera_paused(ctx),
+                "voice_enabled": bool(ctx.config.voice.enabled),
+            },
+        )
 
     @app.get("/api/voice/status")
     async def get_voice_status() -> dict[str, Any]:
@@ -773,6 +888,79 @@ def create_web_app(
         audio_state = _safe_audio_state(ctx.audio_controller, cfg.volume.target_app)
         ctx.broadcast_snapshot()
         return _audio_state_to_dict(audio_state)
+
+    @app.post("/api/audio/volume")
+    async def post_audio_volume(request: Request) -> JSONResponse:
+        denied = _check_rest_origin(request, ctx)
+        if denied is not None:
+            return denied
+        try:
+            raw_body = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(status_code=422, content={"detail": f"Invalid JSON body: {exc}"})
+
+        if not isinstance(raw_body, dict):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "Body must be a JSON object."},
+            )
+
+        has_level = "level_percent" in raw_body and raw_body["level_percent"] is not None
+        has_muted = "muted" in raw_body and raw_body["muted"] is not None
+        if not has_level and not has_muted:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "Provide 'level_percent' (0..100) and/or 'muted' (bool)."},
+            )
+
+        cfg = ctx.config
+        raw_target = raw_body.get("target_app")
+        if raw_target is None:
+            target_app = cfg.volume.target_app
+        elif isinstance(raw_target, str) and raw_target.strip():
+            target_app = raw_target.strip()
+        else:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "Field 'target_app' must be a non-empty string or null."},
+            )
+
+        if has_level:
+            raw_level = raw_body["level_percent"]
+            if isinstance(raw_level, bool) or not isinstance(raw_level, (int, float)):
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": "Field 'level_percent' must be a number in [0, 100]."},
+                )
+            level_percent = float(raw_level)
+            if not (0.0 <= level_percent <= 100.0):
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": "Field 'level_percent' must be within [0, 100]."},
+                )
+            level_scalar = max(0.0, min(1.0, round(level_percent / 100.0, 4)))
+            ctx.audio_controller.set_volume(
+                level_scalar,
+                target_app=target_app,
+                fallback_to_master=cfg.volume.fallback_to_master,
+            )
+
+        if has_muted:
+            raw_muted = raw_body["muted"]
+            if not isinstance(raw_muted, bool):
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": "Field 'muted' must be a boolean."},
+                )
+            ctx.audio_controller.set_mute(
+                raw_muted,
+                target_app=target_app,
+                fallback_to_master=cfg.volume.fallback_to_master,
+            )
+
+        audio_state = _safe_audio_state(ctx.audio_controller, target_app)
+        ctx.broadcast_snapshot()
+        return JSONResponse(status_code=200, content=_audio_state_to_dict(audio_state))
 
     @app.post("/api/audio/target")
     async def post_audio_target(payload: AudioSelectTargetPayload) -> JSONResponse:
@@ -1186,6 +1374,8 @@ class UvicornServerRunner:
                 host=self._host,
                 port=self._active_port,
                 log_level=self._log_level,
+                log_config=None,
+                use_colors=False,
                 access_log=False,
                 lifespan="off",
             )

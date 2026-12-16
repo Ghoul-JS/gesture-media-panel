@@ -48,6 +48,7 @@ class TestOpenAICompatibleIntentPlannerAvailabilityAndConfig:
     def test_conforms_to_intent_planner_port(self) -> None:
         planner = OpenAICompatibleIntentPlanner(api_key="gsk_test")
         assert isinstance(planner, IntentPlannerPort)
+        assert planner.model == "openai/gpt-oss-20b"
 
     def test_provider_none_is_unavailable_and_never_calls_opener(
         self,
@@ -169,7 +170,7 @@ class TestOpenAICompatibleIntentPlannerPlanning:
         planner = OpenAICompatibleIntentPlanner(
             api_key="gsk_secret",
             base_url="https://api.groq.com/openai/v1",
-            model="llama-3.3-70b-versatile",
+            model="openai/gpt-oss-20b",
             provider="groq",
             timeout_s=6.0,
             opener_fn=opener,
@@ -193,7 +194,7 @@ class TestOpenAICompatibleIntentPlannerPlanning:
         assert captured["headers"]["Authorization"] == "Bearer gsk_secret"
         assert captured["body"]["temperature"] == 0.0
         assert captured["body"]["tool_choice"] == "auto"
-        assert len(captured["body"]["tools"]) == len(OPENAI_TOOLS_SCHEMA) == 14
+        assert len(captured["body"]["tools"]) == len(OPENAI_TOOLS_SCHEMA) == 23
         tool_names = {t["function"]["name"] for t in captured["body"]["tools"]}
         assert tool_names == {
             "set_volume",
@@ -201,6 +202,7 @@ class TestOpenAICompatibleIntentPlannerPlanning:
             "set_mute",
             "toggle_mute",
             "media_command",
+            "play_media",
             "seek_relative",
             "open_app",
             "close_app",
@@ -210,8 +212,23 @@ class TestOpenAICompatibleIntentPlannerPlanning:
             "dictate_text",
             "set_timer",
             "system_power",
+            "press_hotkey",
+            "open_url",
+            "open_folder",
+            "take_screenshot",
+            "system_info",
+            "clipboard_read",
+            "scroll_page",
+            "run_macro",
         }
         assert "spotify.exe" in captured["body"]["messages"][0]["content"]
+        system_msg = captured["body"]["messages"][0]["content"]
+        assert "Eres Numbana" in system_msg
+        assert "tuteo" in system_msg
+        assert "play_media" in system_msg
+        assert "open.spotify.com" in system_msg
+        assert "cancelar" in system_msg
+        assert "Sos Numbana" not in system_msg
 
     def test_multi_step_tool_calling_preserves_order_and_classifies_confirm_risk(self) -> None:
         transcript = "abrí Opera, buscá lofi en YouTube y bajá el volumen al 30%"
@@ -305,17 +322,134 @@ class TestOpenAICompatibleIntentPlannerPlanning:
         policy = RiskPolicyEngine()
         assert policy.evaluate_plan(plan) is ActionRisk.BLOCKED
 
-    def test_returns_none_when_llm_emits_no_tool_calls(self) -> None:
+    def test_confirm_fallback_spoken_response_uses_neutral_spanish(self) -> None:
         def opener(_req: urllib.request.Request, *, timeout: float) -> _FakeHTTPResponse:
             return _FakeHTTPResponse(
                 _chat_completion_payload(
-                    tool_calls=None,
-                    content="No entendí qué acción querés realizar.",
+                    tool_calls=[
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "close_app",
+                                "arguments": json.dumps({"app_name": "discord.exe"}),
+                            },
+                        }
+                    ],
+                    content=None,
                 )
             )
 
         planner = OpenAICompatibleIntentPlanner(api_key="gsk_test", opener_fn=opener)
-        assert planner.plan("contame un chiste") is None
+        plan = planner.plan("cierra discord")
+
+        assert plan is not None
+        assert plan.spoken_response == "¿Confirmas ejecutar esta acción?"
+
+    def test_conversational_reply_without_tool_calls_returns_spoken_action_plan(self) -> None:
+        def opener(_req: urllib.request.Request, *, timeout: float) -> _FakeHTTPResponse:
+            return _FakeHTTPResponse(
+                _chat_completion_payload(
+                    tool_calls=None,
+                    content="¡Hola! Todo bien por aquí, ¿en qué te ayudo hoy?",
+                )
+            )
+
+        planner = OpenAICompatibleIntentPlanner(api_key="gsk_test", opener_fn=opener)
+        plan = planner.plan("hola numbana, ¿cómo estás?")
+
+        assert plan is not None
+        assert plan.source == "llm_planner"
+        assert plan.calls == ()
+        assert plan.spoken_response == "¡Hola! Todo bien por aquí, ¿en qué te ayudo hoy?"
+        assert RiskPolicyEngine().evaluate_plan(plan) is ActionRisk.SAFE
+
+    def test_returns_none_when_llm_emits_neither_tools_nor_content(self) -> None:
+        def opener(_req: urllib.request.Request, *, timeout: float) -> _FakeHTTPResponse:
+            return _FakeHTTPResponse(
+                _chat_completion_payload(
+                    tool_calls=None,
+                    content="   ",
+                )
+            )
+
+        planner = OpenAICompatibleIntentPlanner(api_key="gsk_test", opener_fn=opener)
+        assert planner.plan("mmm") is None
+
+    def test_phase2_tools_plan_and_rolling_six_turn_conversation_memory(self) -> None:
+        sent_messages: list[list[dict[str, str]]] = []
+        turn_idx = 0
+
+        def opener(req: urllib.request.Request, *, timeout: float) -> _FakeHTTPResponse:
+            nonlocal turn_idx
+            body = json.loads((req.data or b"{}").decode("utf-8"))
+            sent_messages.append(body["messages"])
+            turn_idx += 1
+            if turn_idx == 1:
+                return _FakeHTTPResponse(
+                    _chat_completion_payload(
+                        tool_calls=[
+                            {
+                                "id": "c1",
+                                "type": "function",
+                                "function": {
+                                    "name": "run_macro",
+                                    "arguments": json.dumps({"macro": "modo_estudio"}),
+                                },
+                            },
+                            {
+                                "id": "c2",
+                                "type": "function",
+                                "function": {
+                                    "name": "open_folder",
+                                    "arguments": json.dumps({"folder": "downloads"}),
+                                },
+                            },
+                        ],
+                        content="Activando modo estudio y abriendo Descargas.",
+                    )
+                )
+            return _FakeHTTPResponse(
+                _chat_completion_payload(
+                    tool_calls=None,
+                    content=f"Respuesta turno {turn_idx}.",
+                )
+            )
+
+        planner = OpenAICompatibleIntentPlanner(api_key="gsk_test", opener_fn=opener)
+
+        # Turn 1: Phase 2 tools recorded in memory
+        plan1 = planner.plan("activá modo estudio y abrí descargas")
+        assert plan1 is not None
+        assert [c.tool_name for c in plan1.calls] == ["run_macro", "open_folder"]
+        assert all(c.risk is ActionRisk.SAFE for c in plan1.calls)
+        assert len(sent_messages[0]) == 2  # system + user
+
+        # Turns 2..8: history grows up to 6 turns (12 messages) and rolls oldest out
+        for i in range(2, 9):
+            res = planner.plan(f"pregunta {i}")
+            assert res is not None
+            assert res.calls == ()
+            assert res.spoken_response == f"Respuesta turno {i}."
+
+        # Turn 2 saw Turn 1 in history: system + 2 history + user = 4
+        assert len(sent_messages[1]) == 4
+        assert sent_messages[1][1]["role"] == "user"
+        assert sent_messages[1][2]["role"] == "assistant"
+        assert "modo_estudio" in sent_messages[1][2]["content"]
+
+        # Turn 8 saw capped 6-turn window (12 history messages): system + 12 + user = 14
+        assert len(sent_messages[-1]) == 14
+        assert len(planner.history) == 12
+        # Oldest turn (Turn 1) was evicted after 7 prior turns
+        assert all("activá modo estudio" not in m["content"] for m in sent_messages[-1][1:-1])
+        assert sent_messages[-1][1]["content"] == "pregunta 2"
+
+        # clear_history resets memory completely
+        planner.clear_history()
+        assert planner.history == ()
+        planner.plan("nuevo hilo")
+        assert len(sent_messages[-1]) == 2
 
     @pytest.mark.parametrize(
         "raw_response",

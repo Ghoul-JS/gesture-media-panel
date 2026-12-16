@@ -499,6 +499,36 @@
                     <span class="mini-switch-track"></span>
                   </span>
                 </label>
+
+                <label class="toggle-row">
+                  <div class="toggle-copy">
+                    <span class="toggle-title">Respuesta hablada de Numbana <code class="has-tooltip" data-tooltip-key="tts_enabled" tabindex="0">tts_enabled</code></span>
+                    <span class="toggle-desc">Numbana responde con voz natural al ejecutar acciones o conversar</span>
+                  </div>
+                  <span class="mini-switch">
+                    <input type="checkbox" id="voiceTtsEnabled" name="voice_tts_enabled">
+                    <span class="mini-switch-track"></span>
+                  </span>
+                </label>
+              </div>
+
+              <div class="field-row">
+                <label class="field-label" for="voiceTtsVoice">Voz de Numbana <code class="has-tooltip" data-tooltip-key="tts_voice" tabindex="0">tts_voice</code></label>
+                <select id="voiceTtsVoice" name="voice_tts_voice">
+                  <option value="es-CO-SalomeNeural" selected>Salomé (Colombia)</option>
+                  <option value="es-AR-ElenaNeural">Elena (Argentina)</option>
+                  <option value="es-MX-DaliaNeural">Dalia (México)</option>
+                  <option value="es-ES-ElviraNeural">Elvira (España)</option>
+                </select>
+              </div>
+
+              <div class="field-row">
+                <label class="field-label" for="voiceWakeWordMode">Modo de activación manos libres <code class="has-tooltip" data-tooltip-key="wake_word_mode" tabindex="0">wake_word_mode</code></label>
+                <select id="voiceWakeWordMode" name="voice_wake_word_mode">
+                  <option value="numbana" selected>Decir "Numbana" (1 frase sin corte)</option>
+                  <option value="openwakeword">openWakeWord (Hey Jarvis / Alexa)</option>
+                  <option value="off">Solo manual / atajo</option>
+                </select>
               </div>
 
               <div class="field-row">
@@ -517,6 +547,22 @@
                     <output id="voiceDuckingLevelOut">20%</output>
                   </div>
                   <input type="range" id="voiceDuckingLevel" min="0.00" max="0.60" step="0.05" value="0.20">
+                </div>
+
+                <div class="slider-field">
+                  <div class="slider-head">
+                    <label for="voiceMicGain">Ganancia de micrófono <code class="has-tooltip" data-tooltip-key="mic_gain" tabindex="0">mic_gain</code></label>
+                    <output id="voiceMicGainOut">1.8x</output>
+                  </div>
+                  <input type="range" id="voiceMicGain" min="0.5" max="4.0" step="0.1" value="1.8">
+                </div>
+
+                <div class="slider-field">
+                  <div class="slider-head">
+                    <label for="voiceMicRms">Umbral de voz (RMS) <code class="has-tooltip" data-tooltip-key="mic_rms_threshold" tabindex="0">mic_rms_threshold</code></label>
+                    <output id="voiceMicRmsOut">140</output>
+                  </div>
+                  <input type="range" id="voiceMicRms" min="40" max="500" step="10" value="140">
                 </div>
               </div>
 
@@ -549,7 +595,7 @@
               <div class="field-row">
                 <label class="field-label" for="voiceLlmProvider">Planificador LLM <code class="has-tooltip" data-tooltip-key="llm_provider" tabindex="0">llm_provider</code></label>
                 <select id="voiceLlmProvider" name="voice_llm_provider">
-                  <option value="groq" selected>Groq LLM (llama-3.3-70b gratis)</option>
+                  <option value="groq" selected>Groq LLM (gpt-oss-20b gratis)</option>
                   <option value="ollama">Ollama local</option>
                   <option value="none">Desactivado (solo carril rápido)</option>
                 </select>
@@ -571,6 +617,38 @@
                     spellcheck="false"
                   >
                   <button type="button" class="btn btn-ghost btn-xs" id="voiceClearGroqKeyBtn">Limpiar</button>
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="voice-key-head">
+                  <label class="field-label" for="voiceSpotifyClientId">Spotify Client ID <code class="has-tooltip" data-tooltip-key="spotify_client_id" tabindex="0">spotify_client_id</code></label>
+                  <span class="voice-key-status" id="voiceSpotifyKeyStatus">Sin credenciales — solo abrirá búsqueda</span>
+                </div>
+                <input
+                  type="text"
+                  class="text-input"
+                  id="voiceSpotifyClientId"
+                  name="voice_spotify_client_id"
+                  placeholder="Client ID (gratis en developer.spotify.com)"
+                  autocomplete="off"
+                  spellcheck="false"
+                >
+              </div>
+
+              <div class="field-row">
+                <label class="field-label" for="voiceSpotifyClientSecret">Spotify Client Secret <code class="has-tooltip" data-tooltip-key="spotify_client_secret" tabindex="0">spotify_client_secret</code></label>
+                <div class="voice-key-row">
+                  <input
+                    type="password"
+                    class="text-input"
+                    id="voiceSpotifyClientSecret"
+                    name="voice_spotify_client_secret"
+                    placeholder="Client Secret (para autoplay en Spotify Desktop)"
+                    autocomplete="off"
+                    spellcheck="false"
+                  >
+                  <button type="button" class="btn btn-ghost btn-xs" id="voiceClearSpotifyKeyBtn">Limpiar</button>
                 </div>
               </div>
 

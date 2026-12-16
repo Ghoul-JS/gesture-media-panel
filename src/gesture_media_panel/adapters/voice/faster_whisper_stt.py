@@ -26,6 +26,7 @@ import numpy as np
 from gesture_media_panel.adapters.voice.stt_worker import (
     DEFAULT_WHISPER_BEAM_SIZE,
     DEFAULT_WHISPER_INITIAL_PROMPT,
+    build_whisper_transcribe_kwargs,
 )
 from gesture_media_panel.ports.voice import TranscriptionResult
 
@@ -108,11 +109,12 @@ def _build_worker_env() -> dict[str, str]:
     env.setdefault("HF_HUB_DISABLE_XET", "1")
     env["PYTHONUNBUFFERED"] = "1"
 
-    package_root = str(Path(__file__).resolve().parents[3])
-    existing_pythonpath = env.get("PYTHONPATH", "")
-    parts = [p for p in existing_pythonpath.split(os.pathsep) if p]
-    if package_root not in parts:
-        env["PYTHONPATH"] = os.pathsep.join([package_root, *parts]) if parts else package_root
+    if not getattr(sys, "frozen", False):
+        package_root = str(Path(__file__).resolve().parents[3])
+        existing_pythonpath = env.get("PYTHONPATH", "")
+        parts = [p for p in existing_pythonpath.split(os.pathsep) if p]
+        if package_root not in parts:
+            env["PYTHONPATH"] = os.pathsep.join([package_root, *parts]) if parts else package_root
     return env
 
 
@@ -430,14 +432,13 @@ class FasterWhisperSTT:
                 if sample_rate_hz != TARGET_SAMPLE_RATE_HZ:
                     audio_f32 = _resample_to_16k(audio_f32, sample_rate_hz)
 
-                segments_iter, info = model.transcribe(
-                    audio_f32,
-                    language=language or None,
+                transcribe_kwargs = build_whisper_transcribe_kwargs(
+                    model,
+                    language=language,
                     beam_size=self._beam_size,
                     initial_prompt=self._initial_prompt or DEFAULT_WHISPER_INITIAL_PROMPT,
-                    vad_filter=True,
-                    condition_on_previous_text=False,
                 )
+                segments_iter, info = model.transcribe(audio_f32, **transcribe_kwargs)
 
                 texts: list[str] = []
                 probs: list[float] = []
@@ -490,10 +491,7 @@ class FasterWhisperSTT:
         self._stop_worker_locked()
         self._model_dir.mkdir(parents=True, exist_ok=True)
 
-        cmd = [
-            sys.executable,
-            "-m",
-            "gesture_media_panel.adapters.voice.stt_worker",
+        worker_args = [
             "--model",
             model_name,
             "--device",
@@ -503,6 +501,15 @@ class FasterWhisperSTT:
             "--model-dir",
             str(self._model_dir),
         ]
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--worker-stt", *worker_args]
+        else:
+            cmd = [
+                sys.executable,
+                "-m",
+                "gesture_media_panel.adapters.voice.stt_worker",
+                *worker_args,
+            ]
         popen_kwargs: dict[str, Any] = {
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,

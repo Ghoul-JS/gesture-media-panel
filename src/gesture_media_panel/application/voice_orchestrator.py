@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
 from gesture_media_panel.application.command_dispatcher import CommandDispatcher
@@ -46,6 +47,9 @@ from gesture_media_panel.ports.voice import (
 logger = logging.getLogger(__name__)
 
 ToolHandlerFn = Callable[[ToolCall], str | None]
+DEFAULT_TTS_PREWARM_PHRASES: tuple[str, ...] = ("¿Sí, dime?", "Listo.", "Cancelado.")
+CONFIRM_CAPTURE_SILENCE_MS: int = 500
+CONFIRM_CAPTURE_MAX_MS: int = 3_500
 
 
 def _serialize_transcript(event: VoiceTranscriptEvent | None) -> dict[str, Any] | None:
@@ -115,8 +119,10 @@ class VoiceOrchestrator:
         tool_handlers: Mapping[str, ToolHandlerFn] | None = None,
         os_executor: OSActionExecutorPort | None = None,
         wakeword_listener: WakeWordListenerPort | None = None,
+        numbana_listener: Any | None = None,
         chime_player: Any | None = None,
         auto_warmup: bool = False,
+        auto_confirm_listen: bool = False,
     ) -> None:
         self._audio_capture = audio_capture
         self._stt = stt
@@ -135,8 +141,10 @@ class VoiceOrchestrator:
         )
         self._os_executor = os_executor
         self._wakeword_listener = wakeword_listener
+        self._numbana_listener = numbana_listener
         self._chime_player = chime_player
         self._auto_warmup: bool = bool(auto_warmup)
+        self._auto_confirm_listen: bool = bool(auto_confirm_listen)
 
         self._state_lock = threading.RLock()
         self._busy_lock = threading.Lock()
@@ -144,8 +152,12 @@ class VoiceOrchestrator:
         self._running: bool = False
         self._last_transcript: VoiceTranscriptEvent | None = None
         self._last_action: VoiceActionEvent | None = None
+        self._last_reply: str = ""
+        self._tts_speaking: bool = False
+        self._pending_followup_confirm_listen: bool = False
         self._worker_thread: threading.Thread | None = None
         self._warmup_thread: threading.Thread | None = None
+        self._tts_warmup_thread: threading.Thread | None = None
 
         # Active listen-cycle ducking state (accessed only while _busy_lock is held)
         self._duck_base_volume: float | None = None
@@ -185,19 +197,22 @@ class VoiceOrchestrator:
             self._start_hotkey_listener(voice_cfg.ptt_hotkey)
             ready_state = self._sync_wakeword_listener(voice_cfg)
             self._transition_state(ready_state)
-            if getattr(self._stt, "should_warmup_local", True):
-                self._maybe_schedule_warmup()
+            self._maybe_schedule_warmup()
+            self._maybe_schedule_tts_prewarm()
         else:
-            self._stop_wakeword_listener()
+            self._stop_all_wake_listeners()
             self._transition_state(VoiceState.OFF)
 
     def stop(self) -> None:
-        """Stop hotkey/wakeword/OS executor, cancel capture, unload STT, and reset to OFF."""
+        """Stop hotkey/wakeword/TTS/OS executor, cancel capture, unload STT, and reset to OFF."""
         with self._state_lock:
             self._running = False
+            self._tts_speaking = False
+            self._pending_followup_confirm_listen = False
 
         self._stop_hotkey_listener()
-        self._stop_wakeword_listener()
+        self._stop_all_wake_listeners()
+        self._stop_tts()
         self._stop_os_executor()
         try:
             self._audio_capture.cancel_capture()
@@ -218,18 +233,36 @@ class VoiceOrchestrator:
         self._transition_state(VoiceState.OFF)
 
     def update_config(self, new_config: AppConfig) -> None:
-        """Hot-apply updated AppConfig, toggling hotkey, wake-word, LLM planner, or STT model."""
+        """Hot-apply updated AppConfig, toggling hotkey, wake-word, TTS, LLM planner, or STT."""
         with self._state_lock:
             old_voice = self._config.voice
             self._config = new_config
             new_voice = new_config.voice
             running = self._running
 
-        if hasattr(self._audio_capture, "set_device"):
+        if hasattr(self._audio_capture, "configure"):
+            try:
+                self._audio_capture.configure(
+                    device=new_voice.input_device,
+                    rms_threshold=new_voice.mic_rms_threshold,
+                    pre_gain=new_voice.mic_gain,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to configure audio capture after config update: %s", exc)
+        elif hasattr(self._audio_capture, "set_device"):
             try:
                 self._audio_capture.set_device(new_voice.input_device)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed to update audio capture device: %s", exc)
+
+        if self._tts is not None and hasattr(self._tts, "configure"):
+            try:
+                self._tts.configure(
+                    voice=new_voice.tts_voice,
+                    enabled=new_voice.tts_enabled,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to configure TTS after config update: %s", exc)
 
         if self._intent_planner is not None and hasattr(self._intent_planner, "configure"):
             try:
@@ -241,6 +274,17 @@ class VoiceOrchestrator:
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed to configure intent planner after config update: %s", exc)
+
+        if self._os_executor is not None and hasattr(self._os_executor, "configure_spotify"):
+            try:
+                self._os_executor.configure_spotify(
+                    new_voice.spotify_client_id,
+                    new_voice.spotify_client_secret,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed to configure Spotify credentials after config update: %s", exc
+                )
 
         model_changed = new_voice.whisper_model != old_voice.whisper_model
         stt_changed = (
@@ -279,8 +323,8 @@ class VoiceOrchestrator:
                 self._start_hotkey_listener(new_voice.ptt_hotkey)
                 ready_state = self._sync_wakeword_listener(new_voice)
                 self._transition_state(ready_state)
-                if getattr(self._stt, "should_warmup_local", True):
-                    self._maybe_schedule_warmup()
+                self._maybe_schedule_warmup()
+                self._maybe_schedule_tts_prewarm()
             else:
                 self._stop_hotkey_listener()
                 self._sync_wakeword_listener(new_voice)
@@ -298,8 +342,17 @@ class VoiceOrchestrator:
             ready_state = self._sync_wakeword_listener(new_voice)
             if self.state in (VoiceState.IDLE, VoiceState.LISTENING_WAKE, VoiceState.OFF):
                 self._transition_state(ready_state)
-        if new_voice.enabled and stt_changed and getattr(self._stt, "should_warmup_local", True):
+        numbana_wake_active = bool(
+            new_voice.wake_word_enabled and new_voice.wake_word_mode == "numbana"
+        )
+        if new_voice.enabled and (stt_changed or numbana_wake_active):
             self._maybe_schedule_warmup()
+        tts_changed = (
+            new_voice.tts_enabled != old_voice.tts_enabled
+            or new_voice.tts_voice != old_voice.tts_voice
+        )
+        if new_voice.enabled and new_voice.tts_enabled and tts_changed:
+            self._maybe_schedule_tts_prewarm()
 
     # ------------------------------------------------------------------
     # Triggering & Listen Cycle
@@ -332,6 +385,7 @@ class VoiceOrchestrator:
             logger.exception("Unhandled error in voice listen worker: %s", exc)
         finally:
             self._busy_lock.release()
+            self._consume_followup_confirm_listen()
 
     def run_listen_cycle(self, source: str = "manual") -> VoiceActionEvent | None:
         """Run one full capture -> ducking -> STT -> route/policy -> execute cycle synchronously."""
@@ -341,6 +395,7 @@ class VoiceOrchestrator:
             return self._run_listen_cycle_locked(source=source)
         finally:
             self._busy_lock.release()
+            self._consume_followup_confirm_listen()
 
     def _run_listen_cycle_locked(self, *, source: str) -> VoiceActionEvent | None:
         with self._state_lock:
@@ -381,18 +436,13 @@ class VoiceOrchestrator:
                 )
             )
 
-        # 2. Pause wake-word listener before opening mic & transition to CAPTURING
-        wakeword_paused = False
-        if self._wakeword_listener is not None and self._wakeword_listener.is_running:
-            try:
-                self._wakeword_listener.pause()
-                wakeword_paused = True
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed to pause wake-word listener before capture: %s", exc)
+        # 2. Pause active wake-word listener before opening mic & transition to CAPTURING
+        paused_listeners = self._pause_active_wake_listener()
 
         # 3. Smart Auto-Ducking setup
         ducked = False
         pre_vol = 0.0
+        pre_duck_volume: float | None = None
         duck_target = vol_cfg.target_app
         fallback = vol_cfg.fallback_to_master
         self._duck_base_volume = None
@@ -415,6 +465,7 @@ class VoiceOrchestrator:
                             fallback_to_master=fallback,
                         )
                         ducked = True
+                        pre_duck_volume = pre_vol
                         self._duck_base_volume = pre_vol
                         self._duck_target_app = duck_target
                 except Exception as exc:  # noqa: BLE001
@@ -429,9 +480,15 @@ class VoiceOrchestrator:
 
             # 4. Capture utterance PCM16
             capture_started = time.perf_counter()
+            if source == "confirmation":
+                capture_silence_ms = CONFIRM_CAPTURE_SILENCE_MS
+                capture_max_ms = CONFIRM_CAPTURE_MAX_MS
+            else:
+                capture_silence_ms = voice_cfg.silence_timeout_ms
+                capture_max_ms = voice_cfg.max_capture_ms
             pcm = self._audio_capture.capture_utterance(
-                silence_timeout_ms=voice_cfg.silence_timeout_ms,
-                max_capture_ms=voice_cfg.max_capture_ms,
+                silence_timeout_ms=capture_silence_ms,
+                max_capture_ms=capture_max_ms,
             )
             capture_duration_ms = (time.perf_counter() - capture_started) * 1000.0
             logger.info(
@@ -439,8 +496,31 @@ class VoiceOrchestrator:
                 len(pcm) if pcm else 0,
                 capture_duration_ms,
             )
+
+            # Restore ducked volume immediately after mic capture finishes so any
+            # TTS prompt or spoken reply (e.g., CONFIRM prompt) plays at full volume.
+            if ducked:
+                try:
+                    self._audio_controller.set_volume(
+                        pre_vol,
+                        target_app=duck_target,
+                        fallback_to_master=fallback,
+                    )
+                    ducked = False
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed to restore pre-ducking volume after capture: %s",
+                        exc,
+                        exc_info=True,
+                    )
             if not pcm:
-                self._transition_state(self._idle_or_wake_state(), detail="empty_audio")
+                next_state = (
+                    VoiceState.AWAITING_CONFIRMATION
+                    if source == "confirmation"
+                    and self._policy.get_pending(self._clock_ms()) is not None
+                    else self._idle_or_wake_state()
+                )
+                self._transition_state(next_state, detail="empty_audio")
                 return None
 
             # 5. Transition to THINKING & run STT
@@ -471,11 +551,17 @@ class VoiceOrchestrator:
             )
 
             if not result.text or not result.text.strip():
-                self._transition_state(self._idle_or_wake_state(), detail="empty_transcript")
+                next_state = (
+                    VoiceState.AWAITING_CONFIRMATION
+                    if source == "confirmation"
+                    and self._policy.get_pending(self._clock_ms()) is not None
+                    else self._idle_or_wake_state()
+                )
+                self._transition_state(next_state, detail="empty_transcript")
                 return None
 
             # 6. Process transcript (route, risk check, execute)
-            return self.process_transcript(result.text)
+            return self.process_transcript(result.text, pre_duck_volume=pre_duck_volume)
 
         except Exception as exc:  # noqa: BLE001
             logger.warning("Voice listen cycle error: %s", exc, exc_info=True)
@@ -507,11 +593,16 @@ class VoiceOrchestrator:
             self._duck_base_volume = None
             self._duck_target_app = None
             self._volume_touched_by_command = False
-            if wakeword_paused and self._wakeword_listener is not None:
-                try:
-                    self._wakeword_listener.resume()
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Failed to resume wake-word listener after capture: %s", exc)
+            with self._state_lock:
+                is_speaking_now = self._tts_speaking
+                pending_confirm_listen = self._pending_followup_confirm_listen
+            if (
+                paused_listeners
+                and not is_speaking_now
+                and not pending_confirm_listen
+                and not self._is_tts_speaking()
+            ):
+                self._resume_wake_listeners(paused_listeners)
 
     # ------------------------------------------------------------------
     # Transcript Processing, Confirmation & Execution
@@ -533,8 +624,23 @@ class VoiceOrchestrator:
         self._publish(transcript_evt)
         return self.process_transcript(text)
 
-    def process_transcript(self, text: str) -> VoiceActionEvent:
+    def process_transcript(
+        self,
+        text: str,
+        *,
+        pre_duck_volume: float | None = None,
+    ) -> VoiceActionEvent:
         """Route a transcript, apply risk policy / confirmation, and execute SAFE tools."""
+        if pre_duck_volume is not None:
+            prev_duck_base = self._duck_base_volume
+            self._duck_base_volume = float(pre_duck_volume)
+            try:
+                return self._process_transcript_impl(text)
+            finally:
+                self._duck_base_volume = prev_duck_base
+        return self._process_transcript_impl(text)
+
+    def _process_transcript_impl(self, text: str) -> VoiceActionEvent:
         now_ms = self._clock_ms()
         with self._state_lock:
             cfg = self._config
@@ -566,6 +672,7 @@ class VoiceOrchestrator:
                     context={
                         "default_target_app": cfg.volume.target_app,
                         "language": voice_cfg.language,
+                        "assistant_name": voice_cfg.assistant_name,
                     },
                 )
             except Exception as exc:  # noqa: BLE001
@@ -623,14 +730,23 @@ class VoiceOrchestrator:
             return action
 
         if risk is ActionRisk.CONFIRM:
+            confirm_timeout_ms = (
+                max(voice_cfg.confirmation_timeout_ms, 12000)
+                if self._auto_confirm_listen
+                else voice_cfg.confirmation_timeout_ms
+            )
             self._policy.stage_confirmation(
                 plan,
                 now_ms=now_ms,
-                timeout_ms=voice_cfg.confirmation_timeout_ms,
+                timeout_ms=confirm_timeout_ms,
             )
             self._play_chime("confirm")
             self._transition_state(VoiceState.AWAITING_CONFIRMATION, detail=summary)
-            return self._record_and_publish_action(
+            clean_summary = re.sub(r"\.exe\b", "", summary, flags=re.IGNORECASE).strip() or summary
+            confirm_prompt = f"¿Confirmo {clean_summary.lower()}?"
+            with self._state_lock:
+                self._last_reply = confirm_prompt
+            action = self._record_and_publish_action(
                 VoiceActionEvent(
                     transcript=text,
                     tool_name=primary_tool,
@@ -638,13 +754,60 @@ class VoiceOrchestrator:
                     status="awaiting_confirmation",
                     summary=summary,
                     timestamp_ms=now_ms,
-                    detail=plan.spoken_response,
+                    detail=plan.spoken_response or confirm_prompt,
                 )
             )
+            if voice_cfg.tts_enabled and self._is_tts_available():
+                self._speak(confirm_prompt, blocking=True)
+                # Restage right after blocking TTS finishes so the user gets the full
+                # confirmation window AFTER Numbana finishes asking.
+                post_tts_now_ms = self._clock_ms()
+                if self._policy.get_pending(post_tts_now_ms) is not None:
+                    self._policy.stage_confirmation(
+                        plan,
+                        now_ms=post_tts_now_ms,
+                        timeout_ms=confirm_timeout_ms,
+                    )
+                    if self.state != VoiceState.AWAITING_CONFIRMATION:
+                        self._transition_state(VoiceState.AWAITING_CONFIRMATION, detail=summary)
+            if (
+                self._auto_confirm_listen
+                and voice_cfg.enabled
+                and self._policy.get_pending(self._clock_ms()) is not None
+            ):
+                if self._busy_lock.locked():
+                    with self._state_lock:
+                        self._pending_followup_confirm_listen = True
+                else:
+                    self._spawn_confirmation_listen()
+            return action
+
+        # Conversational reply (spoken-only plan with no tool calls, evaluated SAFE)
+        if not plan.calls and plan.spoken_response.strip():
+            spoken_reply = plan.spoken_response.strip()
+            with self._state_lock:
+                self._last_reply = spoken_reply
+            action = self._record_and_publish_action(
+                VoiceActionEvent(
+                    transcript=text,
+                    tool_name="conversation",
+                    risk=ActionRisk.SAFE,
+                    status="executed",
+                    summary=spoken_reply,
+                    timestamp_ms=now_ms,
+                )
+            )
+            self._play_chime("success")
+            self._transition_state(self._idle_or_wake_state())
+            self._speak(spoken_reply)
+            return action
 
         # ActionRisk.SAFE -> execute immediately
         try:
-            ok, detail = self._execute_plan(plan, now_ms=now_ms)
+            ok, detail, last_detail, tool_details = self._execute_plan_with_details(
+                plan,
+                now_ms=now_ms,
+            )
             if ok:
                 action = self._record_and_publish_action(
                     VoiceActionEvent(
@@ -658,26 +821,21 @@ class VoiceOrchestrator:
                     )
                 )
                 self._play_chime("success")
-                self._maybe_speak(plan.spoken_response, voice_cfg.tts_enabled, voice_cfg.language)
-            else:
-                self._play_chime("error")
-                action = self._record_and_publish_action(
-                    VoiceActionEvent(
-                        transcript=text,
-                        tool_name=primary_tool,
-                        risk=ActionRisk.SAFE,
-                        status="failed",
-                        summary=summary,
-                        timestamp_ms=now_ms,
-                        detail=detail,
-                    )
+                spoken_reply = self._select_spoken_reply(
+                    plan=plan,
+                    last_detail=last_detail,
+                    detail=detail,
+                    summary=summary,
+                    tool_details=tool_details,
                 )
-            self._transition_state(self._idle_or_wake_state())
-            return action
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "Failed executing voice plan (%s): %s", primary_tool, exc, exc_info=True
-            )
+                if spoken_reply:
+                    with self._state_lock:
+                        self._last_reply = spoken_reply
+                self._transition_state(self._idle_or_wake_state())
+                if spoken_reply:
+                    self._speak(spoken_reply)
+                return action
+
             self._play_chime("error")
             action = self._record_and_publish_action(
                 VoiceActionEvent(
@@ -687,10 +845,33 @@ class VoiceOrchestrator:
                     status="failed",
                     summary=summary,
                     timestamp_ms=now_ms,
-                    detail=str(exc),
+                    detail=detail,
                 )
             )
             self._transition_state(self._idle_or_wake_state())
+            if detail:
+                self._speak(detail)
+            return action
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed executing voice plan (%s): %s", primary_tool, exc, exc_info=True
+            )
+            self._play_chime("error")
+            err_detail = str(exc)
+            action = self._record_and_publish_action(
+                VoiceActionEvent(
+                    transcript=text,
+                    tool_name=primary_tool,
+                    risk=ActionRisk.SAFE,
+                    status="failed",
+                    summary=summary,
+                    timestamp_ms=now_ms,
+                    detail=err_detail,
+                )
+            )
+            self._transition_state(self._idle_or_wake_state())
+            if err_detail:
+                self._speak(err_detail)
             return action
 
     def resolve_pending_confirmation(
@@ -722,6 +903,8 @@ class VoiceOrchestrator:
         transcript = transcript_override if transcript_override is not None else plan.transcript
 
         if resolution == "cancelled":
+            with self._state_lock:
+                self._last_reply = "Cancelado."
             action = self._record_and_publish_action(
                 VoiceActionEvent(
                     transcript=transcript,
@@ -734,11 +917,12 @@ class VoiceOrchestrator:
                 )
             )
             self._transition_state(self._idle_or_wake_state())
+            self._speak("Cancelado.")
             return action
 
         # resolution == "confirmed"
         try:
-            ok, detail = self._execute_plan(plan, now_ms=now_ms)
+            ok, detail, last_detail = self._execute_plan_with_last_detail(plan, now_ms=now_ms)
             if ok:
                 action = self._record_and_publish_action(
                     VoiceActionEvent(
@@ -752,28 +936,19 @@ class VoiceOrchestrator:
                     )
                 )
                 self._play_chime("success")
-                with self._state_lock:
-                    voice_cfg = self._config.voice
-                self._maybe_speak(plan.spoken_response, voice_cfg.tts_enabled, voice_cfg.language)
-            else:
-                self._play_chime("error")
-                action = self._record_and_publish_action(
-                    VoiceActionEvent(
-                        transcript=transcript,
-                        tool_name=primary_tool,
-                        risk=ActionRisk.CONFIRM,
-                        status="failed",
-                        summary=summary,
-                        timestamp_ms=now_ms,
-                        detail=detail,
-                    )
+                spoken_reply = self._select_confirmed_spoken_reply(
+                    plan=plan,
+                    last_detail=last_detail,
+                    detail=detail,
                 )
-            self._transition_state(self._idle_or_wake_state())
-            return action
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "Confirmed plan execution failed (%s): %s", primary_tool, exc, exc_info=True
-            )
+                if spoken_reply:
+                    with self._state_lock:
+                        self._last_reply = spoken_reply
+                self._transition_state(self._idle_or_wake_state())
+                if spoken_reply:
+                    self._speak(spoken_reply)
+                return action
+
             self._play_chime("error")
             action = self._record_and_publish_action(
                 VoiceActionEvent(
@@ -783,22 +958,154 @@ class VoiceOrchestrator:
                     status="failed",
                     summary=summary,
                     timestamp_ms=now_ms,
-                    detail=str(exc),
+                    detail=detail,
                 )
             )
             self._transition_state(self._idle_or_wake_state())
+            if detail:
+                self._speak(detail)
+            return action
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Confirmed plan execution failed (%s): %s", primary_tool, exc, exc_info=True
+            )
+            self._play_chime("error")
+            err_detail = str(exc)
+            action = self._record_and_publish_action(
+                VoiceActionEvent(
+                    transcript=transcript,
+                    tool_name=primary_tool,
+                    risk=ActionRisk.CONFIRM,
+                    status="failed",
+                    summary=summary,
+                    timestamp_ms=now_ms,
+                    detail=err_detail,
+                )
+            )
+            self._transition_state(self._idle_or_wake_state())
+            if err_detail:
+                self._speak(err_detail)
             return action
 
     def _execute_plan(self, plan: ActionPlan, *, now_ms: int) -> tuple[bool, str]:
+        all_ok, joined_detail, _last_detail = self._execute_plan_with_last_detail(
+            plan,
+            now_ms=now_ms,
+        )
+        return (all_ok, joined_detail)
+
+    def _execute_plan_with_last_detail(
+        self,
+        plan: ActionPlan,
+        *,
+        now_ms: int,
+    ) -> tuple[bool, str, str]:
+        all_ok, joined_detail, last_detail, _tool_details = self._execute_plan_with_details(
+            plan,
+            now_ms=now_ms,
+        )
+        return (all_ok, joined_detail, last_detail)
+
+    def _execute_plan_with_details(
+        self,
+        plan: ActionPlan,
+        *,
+        now_ms: int,
+    ) -> tuple[bool, str, str, list[tuple[str, str]]]:
         all_ok = True
         details: list[str] = []
+        last_detail = ""
+        tool_details: list[tuple[str, str]] = []
         for call in plan.calls:
             ok, call_detail = self._execute_tool_call(call, now_ms=now_ms)
             if not ok:
                 all_ok = False
             if call_detail:
                 details.append(call_detail)
-        return (all_ok, "; ".join(details))
+                last_detail = call_detail
+                tool_details.append((call.tool_name, call_detail))
+        return (all_ok, "; ".join(details), last_detail, tool_details)
+
+    @staticmethod
+    def _select_confirmed_spoken_reply(
+        *,
+        plan: ActionPlan,
+        last_detail: str,
+        detail: str,
+    ) -> str:
+        candidate = (last_detail or detail).strip()
+        spanish_prefixes = (
+            "Cerrando ",
+            "No hay ",
+            "Bloqueando",
+            "Suspendiendo",
+            "Reiniciando",
+            "Apagando",
+            "Listo",
+        )
+        if candidate and candidate.startswith(spanish_prefixes):
+            return candidate
+        plan_spoken = plan.spoken_response.strip()
+        if plan_spoken and not plan_spoken.startswith("¿") and not plan_spoken.endswith("?"):
+            return plan_spoken
+        return "Listo."
+
+    def _spawn_confirmation_listen(self) -> bool:
+        with self._state_lock:
+            enabled = bool(self._config.voice.enabled)
+        if not enabled:
+            return False
+        if self._policy.get_pending(self._clock_ms()) is None:
+            return False
+        return self.trigger_listen_async(source="confirmation")
+
+    def _consume_followup_confirm_listen(self) -> None:
+        with self._state_lock:
+            should_listen = self._pending_followup_confirm_listen
+            self._pending_followup_confirm_listen = False
+            enabled = bool(self._config.voice.enabled)
+        if not should_listen:
+            return
+        if not enabled:
+            self._resume_active_wake_listener()
+            return
+        if not self._spawn_confirmation_listen():
+            self._resume_active_wake_listener()
+
+    @staticmethod
+    def _select_spoken_reply(
+        *,
+        plan: ActionPlan,
+        last_detail: str,
+        detail: str,
+        summary: str,
+        tool_details: Sequence[tuple[str, str]] = (),
+    ) -> str:
+        # Dynamic-outcome tools like play_media resolve the real track/artist or search
+        # fallback at execution time; always speak that factual outcome rather than the
+        # planner's optimistic pre-execution response.
+        stub_media_details = {
+            "play_media acknowledged",
+            "play_media executed",
+            "play_media ok",
+        }
+        for tool_name, call_detail in reversed(tool_details):
+            cleaned_detail = call_detail.strip()
+            if (
+                tool_name == "play_media"
+                and cleaned_detail
+                and cleaned_detail.lower() not in stub_media_details
+            ):
+                return cleaned_detail
+
+        generic_query_placeholders = {
+            "Consultando información del sistema.",
+            "Leyendo el portapapeles.",
+        }
+        plan_spoken = plan.spoken_response.strip()
+        if plan_spoken and plan_spoken not in generic_query_placeholders:
+            return plan_spoken
+        return (last_detail or detail or plan_spoken or summary).strip()
 
     def _execute_tool_call(self, call: ToolCall, *, now_ms: int) -> tuple[bool, str]:
         with self._state_lock:
@@ -938,6 +1245,27 @@ class VoiceOrchestrator:
     # Status & Introspection
     # ------------------------------------------------------------------
 
+    def on_tts_speaking_changed(self, speaking: bool) -> None:
+        """Anti-echo hook: pause active wake listener while Numbana speaks, resume after."""
+        with self._state_lock:
+            enabled = bool(self._config.voice.enabled)
+            self._tts_speaking = bool(speaking)
+
+        if speaking:
+            self._pause_active_wake_listener()
+            if enabled:
+                self._transition_state(VoiceState.SPEAKING)
+            return
+
+        if not self._busy_lock.locked():
+            self._resume_active_wake_listener()
+            if enabled:
+                pending = self._policy.get_pending(self._clock_ms())
+                if pending is not None:
+                    self._transition_state(VoiceState.AWAITING_CONFIRMATION)
+                else:
+                    self._transition_state(self._idle_or_wake_state())
+
     def get_status(self) -> dict[str, Any]:
         """Return a JSON-serializable snapshot of voice assistant configuration and state."""
         now_ms = self._clock_ms()
@@ -949,10 +1277,12 @@ class VoiceOrchestrator:
             current_state = self._state
             last_transcript = self._last_transcript
             last_action = self._last_action
+            last_reply = self._last_reply
 
         return {
             "enabled": bool(cfg.enabled),
             "state": current_state.value,
+            "assistant_name": cfg.assistant_name,
             "stt_available": self._is_stt_available(),
             "mic_available": self._is_mic_available(),
             "ptt_hotkey": cfg.ptt_hotkey,
@@ -962,16 +1292,30 @@ class VoiceOrchestrator:
             "groq_api_key_set": bool(
                 cfg.groq_api_key or os.environ.get("GROQ_API_KEY", "").strip()
             ),
+            "spotify_credentials_set": bool(
+                (cfg.spotify_client_id or os.environ.get("SPOTIFY_CLIENT_ID", "").strip())
+                and (
+                    cfg.spotify_client_secret or os.environ.get("SPOTIFY_CLIENT_SECRET", "").strip()
+                )
+            ),
             "input_device": cfg.input_device,
             "ducking_enabled": bool(cfg.ducking_enabled),
             "wake_word_enabled": bool(cfg.wake_word_enabled),
             "wake_word": cfg.wake_word,
+            "wake_word_mode": cfg.wake_word_mode,
+            "wake_word_threshold": float(cfg.wake_word_threshold),
             "wake_word_available": self._is_wakeword_available(),
+            "mic_rms_threshold": float(cfg.mic_rms_threshold),
+            "mic_gain": float(cfg.mic_gain),
+            "tts_enabled": bool(cfg.tts_enabled),
+            "tts_voice": cfg.tts_voice,
+            "tts_available": self._is_tts_available(),
             "llm_available": self._is_llm_available(),
             "llm_provider": cfg.llm_provider,
             "os_actions_available": self._os_executor is not None,
             "last_transcript": _serialize_transcript(last_transcript),
             "last_action": _serialize_action(last_action),
+            "last_reply": last_reply,
             "pending_confirmation": _serialize_pending_plan(pending),
         }
 
@@ -993,11 +1337,39 @@ class VoiceOrchestrator:
         except Exception:  # noqa: BLE001
             return False
 
-    def _is_wakeword_available(self) -> bool:
-        if self._wakeword_listener is None:
+    @staticmethod
+    def _is_listener_available(listener: Any | None) -> bool:
+        if listener is None:
             return False
         try:
-            return bool(self._wakeword_listener.is_available)
+            return bool(listener.is_available)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _is_wakeword_available(self) -> bool:
+        with self._state_lock:
+            mode = self._config.voice.wake_word_mode
+        if mode == "off":
+            return False
+        if mode == "numbana" and self._numbana_listener is not None:
+            return self._is_listener_available(self._numbana_listener)
+        if mode == "openwakeword":
+            return self._is_listener_available(self._wakeword_listener)
+        return self._is_listener_available(self._wakeword_listener)
+
+    def _is_tts_available(self) -> bool:
+        if self._tts is None:
+            return False
+        try:
+            return bool(self._tts.is_available)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _is_tts_speaking(self) -> bool:
+        if self._tts is None:
+            return False
+        try:
+            return bool(getattr(self._tts, "is_speaking", False))
         except Exception:  # noqa: BLE001
             return False
 
@@ -1012,34 +1384,101 @@ class VoiceOrchestrator:
     def _idle_or_wake_state(self) -> VoiceState:
         with self._state_lock:
             voice_cfg = self._config.voice
-        if (
-            voice_cfg.enabled
-            and voice_cfg.wake_word_enabled
-            and self._wakeword_listener is not None
-        ):
-            try:
-                if self._wakeword_listener.is_running:
-                    return VoiceState.LISTENING_WAKE
-            except Exception:  # noqa: BLE001
-                pass
+        if not voice_cfg.enabled:
+            return VoiceState.OFF
+        if voice_cfg.wake_word_enabled and voice_cfg.wake_word_mode != "off":
+            for listener in (self._numbana_listener, self._wakeword_listener):
+                if listener is None:
+                    continue
+                try:
+                    if listener.is_running:
+                        return VoiceState.LISTENING_WAKE
+                except Exception:  # noqa: BLE001
+                    pass
         return VoiceState.IDLE
+
+    def _configure_numbana_listener(self, listener: Any, voice_cfg: VoiceConfig) -> None:
+        if hasattr(listener, "configure"):
+            try:
+                listener.configure(
+                    assistant_name=voice_cfg.assistant_name,
+                    device=voice_cfg.input_device,
+                    rms_threshold=voice_cfg.mic_rms_threshold,
+                    pre_gain=voice_cfg.mic_gain,
+                    language=voice_cfg.language,
+                )
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to configure Numbana listener: %s", exc)
+        if hasattr(listener, "reconfigure"):
+            try:
+                listener.reconfigure(
+                    assistant_name=voice_cfg.assistant_name,
+                    device=voice_cfg.input_device,
+                    rms_threshold=voice_cfg.mic_rms_threshold,
+                    pre_gain=voice_cfg.mic_gain,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to reconfigure Numbana listener: %s", exc)
+
+    def _reconfigure_openwakeword_listener(self, listener: Any, voice_cfg: VoiceConfig) -> None:
+        if not hasattr(listener, "reconfigure"):
+            return
+        try:
+            listener.reconfigure(
+                wake_word=voice_cfg.wake_word,
+                threshold=voice_cfg.wake_word_threshold,
+                pre_gain=voice_cfg.mic_gain,
+                device=voice_cfg.input_device,
+            )
+        except TypeError:
+            try:
+                listener.reconfigure(
+                    wake_word=voice_cfg.wake_word,
+                    device=voice_cfg.input_device,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to reconfigure wake-word listener: %s", exc)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to reconfigure wake-word listener: %s", exc)
 
     def _sync_wakeword_listener(self, voice_cfg: VoiceConfig) -> VoiceState:
         if not voice_cfg.enabled:
-            self._stop_wakeword_listener()
+            self._stop_all_wake_listeners()
             return VoiceState.OFF
 
-        listener = self._wakeword_listener
-        if voice_cfg.wake_word_enabled and listener is not None:
-            if hasattr(listener, "reconfigure"):
+        if not voice_cfg.wake_word_enabled or voice_cfg.wake_word_mode == "off":
+            self._stop_all_wake_listeners()
+            return VoiceState.IDLE
+
+        mode = voice_cfg.wake_word_mode
+        if mode == "numbana" and self._numbana_listener is not None:
+            self._stop_openwakeword_listener()
+            listener = self._numbana_listener
+            self._configure_numbana_listener(listener, voice_cfg)
+            if self._is_listener_available(listener):
                 try:
-                    listener.reconfigure(
-                        wake_word=voice_cfg.wake_word,
-                        device=voice_cfg.input_device,
-                    )
+                    if listener.is_running:
+                        return VoiceState.LISTENING_WAKE
+                    if bool(
+                        listener.start(
+                            self._on_numbana_standalone_wake,
+                            on_inline_command=self._on_numbana_inline_command,
+                        )
+                    ):
+                        return VoiceState.LISTENING_WAKE
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("Failed to reconfigure wake-word listener: %s", exc)
-            if self._is_wakeword_available():
+                    logger.warning("Failed to start Numbana continuous listener: %s", exc)
+            self._stop_numbana_listener()
+            return VoiceState.IDLE
+
+        if (
+            mode == "openwakeword" or (mode == "numbana" and self._numbana_listener is None)
+        ) and self._wakeword_listener is not None:
+            self._stop_numbana_listener()
+            listener = self._wakeword_listener
+            self._reconfigure_openwakeword_listener(listener, voice_cfg)
+            if self._is_listener_available(listener):
                 try:
                     if listener.is_running:
                         return VoiceState.LISTENING_WAKE
@@ -1047,15 +1486,118 @@ class VoiceOrchestrator:
                         return VoiceState.LISTENING_WAKE
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Failed to start wake-word listener: %s", exc)
+            self._stop_openwakeword_listener()
+            return VoiceState.IDLE
 
-        self._stop_wakeword_listener()
+        self._stop_all_wake_listeners()
         return VoiceState.IDLE
+
+    def _pause_active_wake_listener(self) -> list[Any]:
+        paused: list[Any] = []
+        for listener in (self._numbana_listener, self._wakeword_listener):
+            if listener is None:
+                continue
+            try:
+                if listener.is_running:
+                    listener.pause()
+                    paused.append(listener)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to pause wake-word listener: %s", exc)
+        return paused
+
+    def _resume_wake_listeners(self, listeners: list[Any]) -> None:
+        for listener in listeners:
+            try:
+                if listener.is_running:
+                    listener.resume()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to resume wake-word listener: %s", exc)
+
+    def _resume_active_wake_listener(self) -> None:
+        with self._state_lock:
+            voice_cfg = self._config.voice
+        if (
+            not voice_cfg.enabled
+            or not voice_cfg.wake_word_enabled
+            or voice_cfg.wake_word_mode == "off"
+        ):
+            return
+        for listener in (self._numbana_listener, self._wakeword_listener):
+            if listener is None:
+                continue
+            try:
+                if listener.is_running:
+                    listener.resume()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to resume wake-word listener: %s", exc)
 
     def _on_wakeword_detected(self, model_name: str, score: float) -> None:
         logger.info("Wake word detected: model=%s score=%.3f", model_name, float(score))
         self.trigger_listen_async(source=f"wakeword:{model_name}")
 
-    def _stop_wakeword_listener(self) -> None:
+    def _on_numbana_standalone_wake(self, name: str, score: float) -> None:
+        logger.info("Numbana standalone wake detected: name=%s score=%.3f", name, float(score))
+        with self._state_lock:
+            voice_cfg = self._config.voice
+            should_greet = bool(voice_cfg.enabled and voice_cfg.tts_enabled)
+        if should_greet and self._is_tts_available():
+
+            def _greet_and_listen() -> None:
+                self._speak("¿Sí, dime?", blocking=True)
+                self.trigger_listen_async(source="numbana_wake")
+
+            threading.Thread(
+                target=_greet_and_listen,
+                name="NumbanaWakeGreeting",
+                daemon=True,
+            ).start()
+            return
+        self.trigger_listen_async(source="numbana_wake")
+
+    def _on_numbana_inline_command(self, command_text: str, full_transcript: str) -> None:
+        cleaned = str(command_text or "").strip()
+        if not cleaned:
+            return
+        with self._state_lock:
+            if not self._config.voice.enabled:
+                return
+            language = self._config.voice.language
+
+        if not self._busy_lock.acquire(blocking=False):
+            return
+
+        def _run_inline() -> None:
+            try:
+                self._transition_state(VoiceState.THINKING, detail="numbana_inline")
+                transcript_evt = VoiceTranscriptEvent(
+                    text=str(full_transcript or cleaned).strip(),
+                    language=language,
+                    confidence=1.0,
+                    latency_ms=0.0,
+                    timestamp_ms=self._clock_ms(),
+                )
+                with self._state_lock:
+                    self._last_transcript = transcript_evt
+                self._publish(transcript_evt)
+                self.process_transcript(cleaned)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Unhandled error in Numbana inline command worker: %s", exc)
+                self._play_chime("error")
+                self._transition_state(VoiceState.ERROR, detail=str(exc))
+            finally:
+                self._busy_lock.release()
+                self._consume_followup_confirm_listen()
+
+        worker = threading.Thread(
+            target=_run_inline,
+            name="NumbanaInlineCommandWorker",
+            daemon=True,
+        )
+        with self._state_lock:
+            self._worker_thread = worker
+        worker.start()
+
+    def _stop_openwakeword_listener(self) -> None:
         listener = self._wakeword_listener
         if listener is None:
             return
@@ -1064,6 +1606,31 @@ class VoiceOrchestrator:
                 listener.stop()
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to stop wake-word listener: %s", exc)
+
+    def _stop_numbana_listener(self) -> None:
+        listener = self._numbana_listener
+        if listener is None:
+            return
+        try:
+            if listener.is_running:
+                listener.stop()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to stop Numbana continuous listener: %s", exc)
+
+    def _stop_all_wake_listeners(self) -> None:
+        self._stop_openwakeword_listener()
+        self._stop_numbana_listener()
+
+    def _stop_wakeword_listener(self) -> None:
+        self._stop_all_wake_listeners()
+
+    def _stop_tts(self) -> None:
+        if self._tts is None:
+            return
+        try:
+            self._tts.stop()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("tts.stop raised on stop: %s", exc)
 
     def _stop_os_executor(self) -> None:
         executor = self._os_executor
@@ -1085,14 +1652,35 @@ class VoiceOrchestrator:
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Chime playback (%s) failed: %s", kind, exc)
 
+    def _resolve_warmup_target_stt(self, voice_cfg: VoiceConfig) -> Any | None:
+        if getattr(self._stt, "should_warmup_local", True) and self._is_stt_available():
+            return self._stt
+        if voice_cfg.wake_word_enabled and voice_cfg.wake_word_mode == "numbana":
+            for candidate in (
+                getattr(self._numbana_listener, "_stt", None),
+                getattr(self._stt, "local_stt", None),
+            ):
+                if candidate is not None and bool(getattr(candidate, "is_available", False)):
+                    return candidate
+        return None
+
     def _maybe_schedule_warmup(self) -> None:
         """Pre-warm STT on a background daemon thread when ``auto_warmup=True``."""
-        if not self._auto_warmup or not self._is_stt_available():
+        if not self._auto_warmup:
             return
-        if not getattr(self._stt, "should_warmup_local", True):
+        with self._state_lock:
+            if not self._running or not self._config.voice.enabled:
+                return
+            voice_cfg = self._config.voice
+            if self._warmup_thread is not None and self._warmup_thread.is_alive():
+                return
+            model_name = voice_cfg.whisper_model
+
+        target_stt = self._resolve_warmup_target_stt(voice_cfg)
+        if target_stt is None:
             return
         try:
-            if self._stt.is_loaded:
+            if target_stt.is_loaded:
                 return
         except Exception:  # noqa: BLE001
             return
@@ -1102,29 +1690,75 @@ class VoiceOrchestrator:
                 return
             if self._warmup_thread is not None and self._warmup_thread.is_alive():
                 return
-            model_name = self._config.voice.whisper_model
             thread = threading.Thread(
                 target=self._run_stt_warmup,
-                args=(model_name,),
+                args=(target_stt, model_name),
                 name="VoiceSTTWarmup",
                 daemon=True,
             )
             self._warmup_thread = thread
         thread.start()
 
-    def _run_stt_warmup(self, model_name: str) -> None:
+    def _run_stt_warmup(self, target_stt: Any, model_name: str) -> None:
         try:
             with self._state_lock:
                 if not self._running or not self._config.voice.enabled:
                     return
-            if not self._stt.is_loaded:
-                self._stt.load(model_name)
+            if not target_stt.is_loaded:
+                target_stt.load(model_name)
             with self._state_lock:
                 still_running = self._running
-            if not still_running and hasattr(self._stt, "unload"):
-                self._stt.unload()
+            if not still_running and hasattr(target_stt, "unload"):
+                target_stt.unload()
         except Exception as exc:  # noqa: BLE001
             logger.warning("Background STT warmup failed for model=%s: %s", model_name, exc)
+
+    def _maybe_schedule_tts_prewarm(self) -> None:
+        """Pre-warm short neural TTS clips in RAM on a daemon thread when ``auto_warmup=True``."""
+        if not self._auto_warmup:
+            return
+        with self._state_lock:
+            if (
+                not self._running
+                or not self._config.voice.enabled
+                or not self._config.voice.tts_enabled
+            ):
+                return
+            if self._tts_warmup_thread is not None and self._tts_warmup_thread.is_alive():
+                return
+        tts = self._tts
+        if tts is None or not hasattr(tts, "prewarm_phrases") or not self._is_tts_available():
+            return
+        with self._state_lock:
+            if (
+                not self._running
+                or not self._config.voice.enabled
+                or not self._config.voice.tts_enabled
+            ):
+                return
+            if self._tts_warmup_thread is not None and self._tts_warmup_thread.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._run_tts_prewarm,
+                args=(tts,),
+                name="VoiceTTSPrewarm",
+                daemon=True,
+            )
+            self._tts_warmup_thread = thread
+        thread.start()
+
+    def _run_tts_prewarm(self, tts: Any) -> None:
+        try:
+            with self._state_lock:
+                if (
+                    not self._running
+                    or not self._config.voice.enabled
+                    or not self._config.voice.tts_enabled
+                ):
+                    return
+            tts.prewarm_phrases(DEFAULT_TTS_PREWARM_PHRASES)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Background TTS prewarm failed: %s", exc)
 
     def _on_hotkey_triggered(self) -> None:
         self.trigger_listen_async(source="hotkey")
@@ -1157,15 +1791,31 @@ class VoiceOrchestrator:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to update hotkey listener (%s): %s", hotkey, exc)
 
-    def _maybe_speak(self, text: str, tts_enabled: bool, language: str) -> None:
-        if not tts_enabled or not text or self._tts is None:
+    def _speak(self, text: str, *, blocking: bool = False) -> None:
+        cleaned = str(text or "").strip()
+        if not cleaned:
             return
+        with self._state_lock:
+            voice_cfg = self._config.voice
+            tts_enabled = bool(voice_cfg.tts_enabled)
+            language = voice_cfg.language
+        if not tts_enabled or self._tts is None or not self._is_tts_available():
+            return
+        with self._state_lock:
+            self._last_reply = cleaned
         try:
-            if self._tts.is_available:
-                self._transition_state(VoiceState.SPEAKING)
-                self._tts.speak(text, language=language)
+            try:
+                self._tts.speak(cleaned, language=language, blocking=blocking)
+            except TypeError:
+                self._tts.speak(cleaned, language=language)
         except Exception as exc:  # noqa: BLE001
             logger.debug("TTS speak failed: %s", exc)
+
+    def _maybe_speak(self, text: str, tts_enabled: bool, language: str) -> None:
+        if not tts_enabled:
+            return
+        _ = language
+        self._speak(text, blocking=False)
 
     def _transition_state(self, new_state: VoiceState, detail: str = "") -> VoiceStateEvent | None:
         with self._state_lock:
@@ -1183,12 +1833,21 @@ class VoiceOrchestrator:
         return evt
 
     def _record_and_publish_action(self, event: VoiceActionEvent) -> VoiceActionEvent:
-        logger.info(
-            "Voice action outcome: status=%s tool_name=%s summary=%r",
-            event.status,
-            event.tool_name,
-            event.summary,
-        )
+        if event.status == "failed" and event.detail:
+            logger.warning(
+                "Voice action outcome: status=%s tool_name=%s summary=%r detail=%r",
+                event.status,
+                event.tool_name,
+                event.summary,
+                event.detail,
+            )
+        else:
+            logger.info(
+                "Voice action outcome: status=%s tool_name=%s summary=%r",
+                event.status,
+                event.tool_name,
+                event.summary,
+            )
         with self._state_lock:
             self._last_action = event
         self._publish(event)

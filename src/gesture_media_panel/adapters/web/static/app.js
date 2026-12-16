@@ -168,6 +168,24 @@
       body: "Mantiene escucha continua en segundo plano buscando la frase clave para activar el micrófono sin presionar teclas ni usar la cámara.",
       tip: "Tip: ideal cuando estás lejos del teclado; apagalo si preferís activar solo con Push-to-Talk o gesto.",
     },
+    tts_enabled: {
+      title: "Respuesta Hablada de Numbana",
+      key: "tts_enabled",
+      body: "Habilita la voz neural de Numbana para responder preguntas, confirmar acciones y leer información del sistema mientras pausa el wake-word para evitar eco.",
+      tip: "Tip: usa Edge Neural online y cae automáticamente a Windows SAPI si estás sin internet.",
+    },
+    tts_voice: {
+      title: "Voz Neural de Numbana",
+      key: "tts_voice",
+      body: "Selecciona el timbre y acento español usado por Numbana al hablar (Salomé Colombia, Elena Argentina, Dalia México o Elvira España).",
+      tip: "Tip: podés cambiar de voz en caliente y guardar para probar el estilo que más te guste.",
+    },
+    wake_word_mode: {
+      title: "Modo Manos Libres",
+      key: "wake_word_mode",
+      body: "Define cómo despierta Numbana sin tocar teclas: decir 'Numbana' en una sola frase sin corte, usar modelos locales openWakeWord o dejarlo solo manual.",
+      tip: "Tip: en modo 'Numbana' podés decir 'Numbana, abrí Spotify' de corrido sin esperar un segundo pitido.",
+    },
     wake_word: {
       title: "Frase Clave (Wake Word)",
       key: "wake_word",
@@ -179,6 +197,18 @@
       key: "ducking_level",
       body: "Porcentaje al que baja temporalmente el volumen de tu música mientras el micrófono captura tu comando.",
       tip: "Tip: en 0% silencia por completo los 2–3 s que hablás (ideal con parlantes cerca del mic); en 15–20% deja música suave de fondo.",
+    },
+    mic_gain: {
+      title: "Ganancia de Micrófono",
+      key: "mic_gain",
+      body: "Amplificación digital previa al detector de voz (VAD) para micrófonos de notebook o voces bajas antes de enviar el audio a transcripción.",
+      tip: "Tip: 1.8x funciona muy bien en la mayoría de micrófonos; bajalo a 1.0x si usás un mic USB de alta ganancia.",
+    },
+    mic_rms_threshold: {
+      title: "Umbral de Voz (RMS)",
+      key: "mic_rms_threshold",
+      body: "Nivel mínimo de energía acústica (RMS) necesario para considerar que empezaste a hablar e iniciar la captura.",
+      tip: "Tip: bajalo (80–120) si le cuesta detectarte; subilo (180–300) si hay ventiladores o ruido ambiente.",
     },
     input_device: {
       title: "Micrófono de Entrada",
@@ -203,6 +233,18 @@
       key: "groq_api_key",
       body: "Clave gratuita de console.groq.com usada para transcripción ultra precisa y planificación inteligente. Se guarda solo en tu PC y nunca vuelve a mostrarse al recargar.",
       tip: "Tip: si ya dice 'Key guardada', dejá el campo vacío para conservarla o usá Limpiar para borrarla.",
+    },
+    spotify_client_id: {
+      title: "Spotify Client ID",
+      key: "spotify_client_id",
+      body: "Identificador de app gratuita creada en developer.spotify.com para resolver canciones y artistas mediante Spotify Web API y reproducirlos directo en Spotify Desktop.",
+      tip: "Tip: sin credenciales, los comandos de Spotify igual abren la búsqueda nativa dentro de la app de escritorio.",
+    },
+    spotify_client_secret: {
+      title: "Spotify Client Secret",
+      key: "spotify_client_secret",
+      body: "Clave secreta de tu app en developer.spotify.com usada junto al Client ID para pedir un token Client Credentials y lanzar autoplay directo en Spotify Desktop. Nunca se reenvía al navegador.",
+      tip: "Tip: si ya dice 'Credenciales guardadas', dejá el campo vacío para conservar el secreto o usá Limpiar para borrarlo.",
     },
     ptt_hotkey: {
       title: "Atajo Push-to-Talk",
@@ -291,6 +333,9 @@
     voiceEnabled: document.getElementById("voiceEnabled"),
     voiceDuckingEnabled: document.getElementById("voiceDuckingEnabled"),
     voiceWakeWordEnabled: document.getElementById("voiceWakeWordEnabled"),
+    voiceTtsEnabled: document.getElementById("voiceTtsEnabled"),
+    voiceTtsVoice: document.getElementById("voiceTtsVoice"),
+    voiceWakeWordMode: document.getElementById("voiceWakeWordMode"),
     voiceWakeWord: document.getElementById("voiceWakeWord"),
     voiceLlmProvider: document.getElementById("voiceLlmProvider"),
     voicePttHotkey: document.getElementById("voicePttHotkey"),
@@ -300,6 +345,10 @@
     voiceGroqApiKey: document.getElementById("voiceGroqApiKey"),
     voiceGroqKeyStatus: document.getElementById("voiceGroqKeyStatus"),
     voiceClearGroqKeyBtn: document.getElementById("voiceClearGroqKeyBtn"),
+    voiceSpotifyClientId: document.getElementById("voiceSpotifyClientId"),
+    voiceSpotifyClientSecret: document.getElementById("voiceSpotifyClientSecret"),
+    voiceSpotifyKeyStatus: document.getElementById("voiceSpotifyKeyStatus"),
+    voiceClearSpotifyKeyBtn: document.getElementById("voiceClearSpotifyKeyBtn"),
     voiceInputDevice: document.getElementById("voiceInputDevice"),
     refreshMicsBtn: document.getElementById("refreshMicsBtn"),
     configFeedback: document.getElementById("configFeedback"),
@@ -315,6 +364,8 @@
       seekScrubSpanSeconds: { input: document.getElementById("seekScrubSpanSeconds"), out: document.getElementById("seekScrubSpanSecondsOut"), fmt: (v) => `${Math.round(v)} s` },
       seekHorizontalSpan: { input: document.getElementById("seekHorizontalSpan"), out: document.getElementById("seekHorizontalSpanOut"), fmt: (v) => Number(v).toFixed(2) },
       voiceDuckingLevel: { input: document.getElementById("voiceDuckingLevel"), out: document.getElementById("voiceDuckingLevelOut"), fmt: (v) => `${Math.round(Number(v) * 100)}%` },
+      voiceMicGain: { input: document.getElementById("voiceMicGain"), out: document.getElementById("voiceMicGainOut"), fmt: (v) => `${Number(v).toFixed(1)}x` },
+      voiceMicRms: { input: document.getElementById("voiceMicRms"), out: document.getElementById("voiceMicRmsOut"), fmt: (v) => `${Math.round(Number(v))}` },
     },
     gestureSelects: Array.from(document.querySelectorAll("select[data-gesture]")),
 
@@ -357,6 +408,7 @@
     lastLandmarks: null,
     voiceDevices: [],
     voiceClearGroqKeyPending: false,
+    voiceClearSpotifyKeyPending: false,
     voice: {
       enabled: false,
       state: "OFF",
@@ -365,10 +417,18 @@
       llm_provider: "groq",
       wake_word_enabled: false,
       wake_word: "hey_jarvis",
+      wake_word_mode: "numbana",
+      tts_enabled: false,
+      tts_voice: "es-CO-SalomeNeural",
+      mic_gain: 1.8,
+      mic_rms_threshold: 140,
       groq_api_key_set: false,
+      spotify_client_id: "",
+      spotify_credentials_set: false,
       input_device: "default",
       last_transcript: null,
       last_action: null,
+      last_reply: "",
       pending_confirmation: null,
     },
   };
@@ -665,6 +725,26 @@
         els.voiceWakeWordEnabled.checked = Boolean(config.voice.wake_word_enabled);
         state.voice.wake_word_enabled = Boolean(config.voice.wake_word_enabled);
       }
+      if (els.voiceTtsEnabled) {
+        els.voiceTtsEnabled.checked = Boolean(config.voice.tts_enabled);
+        state.voice.tts_enabled = Boolean(config.voice.tts_enabled);
+      }
+      if (els.voiceTtsVoice && typeof config.voice.tts_voice === "string" && config.voice.tts_voice.trim()) {
+        const ttsVoiceVal = config.voice.tts_voice.trim();
+        const hasVoiceOpt = Array.from(els.voiceTtsVoice.options).some((opt) => opt.value === ttsVoiceVal);
+        if (!hasVoiceOpt) {
+          const extraVoiceOpt = document.createElement("option");
+          extraVoiceOpt.value = ttsVoiceVal;
+          extraVoiceOpt.textContent = ttsVoiceVal;
+          els.voiceTtsVoice.appendChild(extraVoiceOpt);
+        }
+        els.voiceTtsVoice.value = ttsVoiceVal;
+        state.voice.tts_voice = ttsVoiceVal;
+      }
+      if (els.voiceWakeWordMode && typeof config.voice.wake_word_mode === "string" && config.voice.wake_word_mode.trim()) {
+        els.voiceWakeWordMode.value = config.voice.wake_word_mode.trim();
+        state.voice.wake_word_mode = config.voice.wake_word_mode.trim();
+      }
       if (els.voiceWakeWord && typeof config.voice.wake_word === "string" && config.voice.wake_word.trim()) {
         els.voiceWakeWord.value = config.voice.wake_word;
         state.voice.wake_word = config.voice.wake_word;
@@ -682,6 +762,8 @@
         state.voice.llm_provider = llmVal;
       }
       setSliderValue("voiceDuckingLevel", config.voice.ducking_level);
+      setSliderValue("voiceMicGain", config.voice.mic_gain);
+      setSliderValue("voiceMicRms", config.voice.mic_rms_threshold);
       if (els.voicePttHotkey && typeof config.voice.ptt_hotkey === "string") {
         els.voicePttHotkey.value = config.voice.ptt_hotkey;
         state.voice.ptt_hotkey = config.voice.ptt_hotkey;
@@ -703,7 +785,15 @@
       if (typeof config.voice.groq_api_key_set === "boolean") {
         state.voice.groq_api_key_set = config.voice.groq_api_key_set;
       }
+      if (els.voiceSpotifyClientId && typeof config.voice.spotify_client_id === "string") {
+        els.voiceSpotifyClientId.value = config.voice.spotify_client_id;
+        state.voice.spotify_client_id = config.voice.spotify_client_id;
+      }
+      if (typeof config.voice.spotify_credentials_set === "boolean") {
+        state.voice.spotify_credentials_set = config.voice.spotify_credentials_set;
+      }
       state.voiceClearGroqKeyPending = false;
+      state.voiceClearSpotifyKeyPending = false;
       renderVoiceUi();
     }
   }
@@ -726,8 +816,13 @@
     const voiceState = v.state || "OFF";
 
     if (els.voiceStateBadge) {
-      els.voiceStateBadge.textContent =
-        voiceState === "LISTENING_WAKE" ? "ESCUCHANDO WAKE" : voiceState;
+      let badgeLabel = voiceState;
+      if (voiceState === "LISTENING_WAKE") {
+        badgeLabel = "ESCUCHANDO WAKE";
+      } else if (voiceState === "SPEAKING") {
+        badgeLabel = "HABLANDO";
+      }
+      els.voiceStateBadge.textContent = badgeLabel;
       els.voiceStateBadge.className = `voice-state-badge voice-${voiceState} voice-state-${voiceState}`;
     }
 
@@ -738,6 +833,7 @@
     if (els.topbarVoiceBtn) {
       els.topbarVoiceBtn.classList.toggle("is-capturing", voiceState === "CAPTURING");
       els.topbarVoiceBtn.classList.toggle("is-thinking", voiceState === "THINKING");
+      els.topbarVoiceBtn.classList.toggle("is-speaking", voiceState === "SPEAKING");
       els.topbarVoiceBtn.classList.toggle("is-confirm", voiceState === "AWAITING_CONFIRMATION");
       els.topbarVoiceBtn.classList.toggle("is-off", voiceState === "OFF");
       els.topbarVoiceBtn.title = `Asistente de voz (${voiceState}) · ${formatHotkeyLabel(v.ptt_hotkey)}`;
@@ -753,6 +849,8 @@
           labelSpan.textContent = "Escuchando…";
         } else if (voiceState === "THINKING") {
           labelSpan.textContent = "Procesando…";
+        } else if (voiceState === "SPEAKING") {
+          labelSpan.textContent = "Hablando…";
         } else {
           labelSpan.textContent = "Hablar ahora";
         }
@@ -806,6 +904,19 @@
         els.voiceGroqKeyStatus.textContent = "Sin key — usará Whisper local";
       }
     }
+
+    if (els.voiceSpotifyKeyStatus) {
+      els.voiceSpotifyKeyStatus.classList.remove("is-set", "is-clearing");
+      if (state.voiceClearSpotifyKeyPending) {
+        els.voiceSpotifyKeyStatus.textContent = "Se eliminarán al guardar";
+        els.voiceSpotifyKeyStatus.classList.add("is-clearing");
+      } else if (v.spotify_credentials_set) {
+        els.voiceSpotifyKeyStatus.textContent = "Credenciales guardadas";
+        els.voiceSpotifyKeyStatus.classList.add("is-set");
+      } else {
+        els.voiceSpotifyKeyStatus.textContent = "Sin credenciales — solo abrirá búsqueda";
+      }
+    }
   }
 
   function applyVoiceStatus(voiceData) {
@@ -831,8 +942,29 @@
     if (typeof voiceData.wake_word === "string" && voiceData.wake_word.trim()) {
       state.voice.wake_word = voiceData.wake_word;
     }
+    if (typeof voiceData.wake_word_mode === "string" && voiceData.wake_word_mode.trim()) {
+      state.voice.wake_word_mode = voiceData.wake_word_mode;
+    }
+    if (typeof voiceData.tts_enabled === "boolean") {
+      state.voice.tts_enabled = voiceData.tts_enabled;
+    }
+    if (typeof voiceData.tts_voice === "string" && voiceData.tts_voice.trim()) {
+      state.voice.tts_voice = voiceData.tts_voice;
+    }
+    if (typeof voiceData.mic_gain === "number") {
+      state.voice.mic_gain = voiceData.mic_gain;
+    }
+    if (typeof voiceData.mic_rms_threshold === "number") {
+      state.voice.mic_rms_threshold = voiceData.mic_rms_threshold;
+    }
+    if (typeof voiceData.last_reply === "string") {
+      state.voice.last_reply = voiceData.last_reply;
+    }
     if (typeof voiceData.groq_api_key_set === "boolean") {
       state.voice.groq_api_key_set = voiceData.groq_api_key_set;
+    }
+    if (typeof voiceData.spotify_credentials_set === "boolean") {
+      state.voice.spotify_credentials_set = voiceData.spotify_credentials_set;
     }
     if (typeof voiceData.input_device === "string" && voiceData.input_device.trim()) {
       state.voice.input_device = voiceData.input_device;
@@ -1514,10 +1646,17 @@
       enabled: Boolean(els.voiceEnabled && els.voiceEnabled.checked),
       ducking_enabled: Boolean(els.voiceDuckingEnabled && els.voiceDuckingEnabled.checked),
       wake_word_enabled: Boolean(els.voiceWakeWordEnabled && els.voiceWakeWordEnabled.checked),
+      tts_enabled: Boolean(els.voiceTtsEnabled && els.voiceTtsEnabled.checked),
+      tts_voice: (els.voiceTtsVoice && els.voiceTtsVoice.value) || "es-CO-SalomeNeural",
+      wake_word_mode: (els.voiceWakeWordMode && els.voiceWakeWordMode.value) || "numbana",
       wake_word: (els.voiceWakeWord && els.voiceWakeWord.value) || "hey_jarvis",
       llm_provider: (els.voiceLlmProvider && els.voiceLlmProvider.value) || "groq",
       ducking_level: Number(
         els.sliders.voiceDuckingLevel ? els.sliders.voiceDuckingLevel.input.value : 0.2
+      ),
+      mic_gain: Number(els.sliders.voiceMicGain ? els.sliders.voiceMicGain.input.value : 1.8),
+      mic_rms_threshold: Number(
+        els.sliders.voiceMicRms ? els.sliders.voiceMicRms.input.value : 140
       ),
       ptt_hotkey:
         ((els.voicePttHotkey && els.voicePttHotkey.value) || "").trim() || "ctrl+alt+space",
@@ -1532,6 +1671,24 @@
       voicePayload.groq_api_key = rawGroqKey;
     } else if (state.voiceClearGroqKeyPending) {
       voicePayload.groq_api_key = "";
+    }
+
+    if (state.voiceClearSpotifyKeyPending) {
+      voicePayload.spotify_client_id = "";
+      voicePayload.spotify_client_secret = "";
+    } else {
+      const rawSpotifyId = (
+        (els.voiceSpotifyClientId && els.voiceSpotifyClientId.value) ||
+        ""
+      ).trim();
+      voicePayload.spotify_client_id = rawSpotifyId;
+      const rawSpotifySecret = (
+        (els.voiceSpotifyClientSecret && els.voiceSpotifyClientSecret.value) ||
+        ""
+      ).trim();
+      if (rawSpotifySecret !== "") {
+        voicePayload.spotify_client_secret = rawSpotifySecret;
+      }
     }
 
     return {
@@ -1660,6 +1817,21 @@
         state.configDirty = true;
       });
     }
+    if (els.voiceTtsEnabled) {
+      els.voiceTtsEnabled.addEventListener("change", () => {
+        state.configDirty = true;
+      });
+    }
+    if (els.voiceTtsVoice) {
+      els.voiceTtsVoice.addEventListener("change", () => {
+        state.configDirty = true;
+      });
+    }
+    if (els.voiceWakeWordMode) {
+      els.voiceWakeWordMode.addEventListener("change", () => {
+        state.configDirty = true;
+      });
+    }
     if (els.voiceWakeWord) {
       els.voiceWakeWord.addEventListener("change", () => {
         state.configDirty = true;
@@ -1719,6 +1891,37 @@
         renderVoiceUi();
       });
     }
+    if (els.voiceSpotifyClientId) {
+      els.voiceSpotifyClientId.addEventListener("input", () => {
+        state.configDirty = true;
+        if (els.voiceSpotifyClientId.value.trim() !== "") {
+          state.voiceClearSpotifyKeyPending = false;
+          renderVoiceUi();
+        }
+      });
+    }
+    if (els.voiceSpotifyClientSecret) {
+      els.voiceSpotifyClientSecret.addEventListener("input", () => {
+        state.configDirty = true;
+        if (els.voiceSpotifyClientSecret.value.trim() !== "") {
+          state.voiceClearSpotifyKeyPending = false;
+          renderVoiceUi();
+        }
+      });
+    }
+    if (els.voiceClearSpotifyKeyBtn) {
+      els.voiceClearSpotifyKeyBtn.addEventListener("click", () => {
+        if (els.voiceSpotifyClientId) {
+          els.voiceSpotifyClientId.value = "";
+        }
+        if (els.voiceSpotifyClientSecret) {
+          els.voiceSpotifyClientSecret.value = "";
+        }
+        state.voiceClearSpotifyKeyPending = true;
+        state.configDirty = true;
+        renderVoiceUi();
+      });
+    }
 
     els.configForm.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -1745,10 +1948,23 @@
         if (els.voiceGroqApiKey) {
           els.voiceGroqApiKey.value = "";
         }
+        if (els.voiceSpotifyClientSecret) {
+          els.voiceSpotifyClientSecret.value = "";
+        }
         state.voiceClearGroqKeyPending = false;
+        state.voiceClearSpotifyKeyPending = false;
         state.configDirty = false;
-        if (body && body.voice && typeof body.voice.groq_api_key_set === "boolean") {
-          state.voice.groq_api_key_set = body.voice.groq_api_key_set;
+        if (body && body.voice) {
+          if (typeof body.voice.groq_api_key_set === "boolean") {
+            state.voice.groq_api_key_set = body.voice.groq_api_key_set;
+          }
+          if (typeof body.voice.spotify_credentials_set === "boolean") {
+            state.voice.spotify_credentials_set = body.voice.spotify_credentials_set;
+          }
+          if (els.voiceSpotifyClientId && typeof body.voice.spotify_client_id === "string") {
+            els.voiceSpotifyClientId.value = body.voice.spotify_client_id;
+            state.voice.spotify_client_id = body.voice.spotify_client_id;
+          }
           renderVoiceUi();
         }
         setConfigFeedback("Configuración aplicada y guardada en config.json.", "ok");
@@ -1769,7 +1985,14 @@
         if (els.voiceGroqApiKey) {
           els.voiceGroqApiKey.value = "";
         }
+        if (els.voiceSpotifyClientId) {
+          els.voiceSpotifyClientId.value = "";
+        }
+        if (els.voiceSpotifyClientSecret) {
+          els.voiceSpotifyClientSecret.value = "";
+        }
         state.voiceClearGroqKeyPending = false;
+        state.voiceClearSpotifyKeyPending = false;
         state.configDirty = false;
         hydrateConfigForm(defaults, []);
         setConfigFeedback("Valores por defecto restaurados.", "ok");

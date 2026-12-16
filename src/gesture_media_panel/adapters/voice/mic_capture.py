@@ -5,11 +5,15 @@ from __future__ import annotations
 import logging
 import math
 import threading
+import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 import numpy as np
+
+from gesture_media_panel.domain.voice_router import extract_numbana_wake_command
+from gesture_media_panel.ports.voice import SpeechToTextPort
 
 logger = logging.getLogger(__name__)
 
@@ -17,8 +21,12 @@ DEFAULT_SAMPLE_RATE_HZ: int = 16_000
 DEFAULT_CHANNELS: int = 1
 DEFAULT_FRAME_MS: int = 30
 DEFAULT_PRE_ROLL_MS: int = 300
-DEFAULT_RMS_THRESHOLD: float = 350.0
+DEFAULT_RMS_THRESHOLD: float = 140.0
+DEFAULT_PRE_GAIN: float = 1.8
 MAX_ONSET_WAIT_MS: int = 3_500
+DEFAULT_NUMBANA_SILENCE_MS: int = 450
+DEFAULT_NUMBANA_MAX_BURST_MS: int = 4_000
+DEFAULT_NUMBANA_MIN_SPEECH_MS: int = 180
 
 _MAPPER_DEVICE_PREFIXES: tuple[str, ...] = (
     "microsoft sound mapper",
@@ -26,6 +34,9 @@ _MAPPER_DEVICE_PREFIXES: tuple[str, ...] = (
 )
 
 SoundDeviceLoader = Callable[[], Any | None]
+OnWakeDetected = Callable[[str, float], None]
+OnInlineCommand = Callable[[str, str], None]
+_UNSET: Any = object()
 
 
 def _default_sounddevice_loader() -> Any | None:
@@ -35,6 +46,20 @@ def _default_sounddevice_loader() -> Any | None:
     except Exception:
         return None
     return sounddevice
+
+
+def apply_pcm16_pre_gain(pcm16: bytes, gain: float) -> bytes:
+    """Multiply mono PCM16 samples by clamped gain [0.5..6.0] with safe int16 clipping."""
+    sample_count = len(pcm16) // 2
+    if sample_count == 0:
+        return b""
+    aligned = pcm16[: sample_count * 2]
+    clamped_gain = max(0.5, min(6.0, float(gain)))
+    if abs(clamped_gain - 1.0) < 1e-3:
+        return aligned
+    samples = np.frombuffer(aligned, dtype="<i2").astype(np.float64)
+    scaled = np.clip(np.rint(samples * clamped_gain), -32768.0, 32767.0).astype("<i2")
+    return scaled.tobytes()
 
 
 def compute_pcm16_rms(frame: bytes) -> float:
@@ -266,14 +291,17 @@ def extract_utterance_from_frames(
     rms_threshold: float = DEFAULT_RMS_THRESHOLD,
     pre_roll_ms: int = DEFAULT_PRE_ROLL_MS,
     adaptive_noise_floor: bool = False,
+    pre_gain: float = 1.0,
     cancel_event: threading.Event | None = None,
 ) -> bytes:
     """Extract a single speech utterance from a stream of PCM16 frames using energy VAD.
 
-    Waits up to ``min(max_capture_ms, 3500)`` ms for speech onset while retaining a
-    ``pre_roll_ms`` ring buffer. Once speech starts, records until ``silence_timeout_ms``
-    of consecutive silence, ``max_capture_ms`` elapsed, or ``cancel_event`` is set.
-    Returns raw PCM16 bytes (or ``b""`` if no speech was detected or capture was cancelled).
+    Applies ``pre_gain`` to each incoming frame BEFORE computing RMS/VAD so quiet laptop
+    microphones trigger speech detection reliably. Waits up to ``min(max_capture_ms, 3500)``
+    ms for speech onset while retaining a ``pre_roll_ms`` ring buffer. Once speech starts,
+    records until ``silence_timeout_ms`` of consecutive silence, ``max_capture_ms`` elapsed,
+    or ``cancel_event`` is set. Returns raw PCM16 bytes (or ``b""`` if no speech was detected
+    or capture was cancelled).
     """
     if frame_ms <= 0 or max_capture_ms <= 0:
         return b""
@@ -294,8 +322,12 @@ def extract_utterance_from_frames(
         if not frame:
             continue
 
+        boosted_frame = apply_pcm16_pre_gain(frame, pre_gain)
+        if not boosted_frame:
+            continue
+
         elapsed_ms += frame_ms
-        rms = compute_pcm16_rms(frame)
+        rms = compute_pcm16_rms(boosted_frame)
         effective_threshold = float(rms_threshold)
         if adaptive_noise_floor and noise_floor is not None:
             effective_threshold = max(effective_threshold, noise_floor * 2.0)
@@ -308,17 +340,17 @@ def extract_utterance_from_frames(
                 if pre_roll_capacity > 0 and pre_roll:
                     captured.extend(pre_roll)
                     pre_roll.clear()
-                captured.append(frame)
+                captured.append(boosted_frame)
                 consecutive_silence_ms = 0
             else:
                 if adaptive_noise_floor:
                     noise_floor = rms if noise_floor is None else (0.85 * noise_floor + 0.15 * rms)
                 if pre_roll_capacity > 0:
-                    pre_roll.append(frame)
+                    pre_roll.append(boosted_frame)
                 if elapsed_ms >= onset_wait_limit_ms:
                     break
         else:
-            captured.append(frame)
+            captured.append(boosted_frame)
             if is_speech:
                 consecutive_silence_ms = 0
             else:
@@ -372,6 +404,15 @@ class NullAudioCapture:
         _ = device
         return None
 
+    def configure(
+        self,
+        device: int | str | None = None,
+        rms_threshold: float | None = None,
+        pre_gain: float | None = None,
+    ) -> None:
+        _ = (device, rms_threshold, pre_gain)
+        return None
+
 
 class SoundDeviceAudioCapture:
     """AudioCapturePort implementation backed by ``sounddevice.RawInputStream``."""
@@ -384,6 +425,7 @@ class SoundDeviceAudioCapture:
         frame_ms: int = DEFAULT_FRAME_MS,
         pre_roll_ms: int = DEFAULT_PRE_ROLL_MS,
         rms_threshold: float = DEFAULT_RMS_THRESHOLD,
+        pre_gain: float = DEFAULT_PRE_GAIN,
         adaptive_noise_floor: bool = True,
         device: int | str | None = None,
         sd_loader: SoundDeviceLoader | None = None,
@@ -392,7 +434,8 @@ class SoundDeviceAudioCapture:
         self._channels = int(channels)
         self._frame_ms = int(frame_ms)
         self._pre_roll_ms = int(pre_roll_ms)
-        self._rms_threshold = float(rms_threshold)
+        self._rms_threshold = max(20.0, min(2000.0, float(rms_threshold)))
+        self._pre_gain = max(0.5, min(6.0, float(pre_gain)))
         self._adaptive_noise_floor = bool(adaptive_noise_floor)
         self._device: int | str | None = _normalize_device_spec(device)
         self._sd_loader: SoundDeviceLoader = sd_loader or _default_sounddevice_loader
@@ -451,10 +494,35 @@ class SoundDeviceAudioCapture:
         with self._lock:
             return self._device
 
+    @property
+    def rms_threshold(self) -> float:
+        with self._lock:
+            return self._rms_threshold
+
+    @property
+    def pre_gain(self) -> float:
+        with self._lock:
+            return self._pre_gain
+
     def set_device(self, device: str | int | None) -> None:
         """Hot-update the microphone device used for subsequent utterances."""
         with self._lock:
             self._device = _normalize_device_spec(device)
+
+    def configure(
+        self,
+        device: int | str | None = None,
+        rms_threshold: float | None = None,
+        pre_gain: float | None = None,
+    ) -> None:
+        """Hot-update microphone device, VAD RMS threshold, and/or software pre-gain."""
+        with self._lock:
+            if device is not None:
+                self._device = _normalize_device_spec(device)
+            if rms_threshold is not None:
+                self._rms_threshold = max(20.0, min(2000.0, float(rms_threshold)))
+            if pre_gain is not None:
+                self._pre_gain = max(0.5, min(6.0, float(pre_gain)))
 
     def _resolve_capture_samplerate(self, sd: Any, device: int | str | None) -> int:
         """Query the target input device's native sample rate, falling back to target rate."""
@@ -501,6 +569,8 @@ class SoundDeviceAudioCapture:
 
         with self._lock:
             current_device = self._device
+            current_rms_threshold = self._rms_threshold
+            current_pre_gain = self._pre_gain
 
         capture_rate_hz = self._resolve_capture_samplerate(sd, current_device)
         samples_per_frame = max(1, (capture_rate_hz * self._frame_ms) // 1000)
@@ -519,9 +589,10 @@ class SoundDeviceAudioCapture:
                     frame_ms=self._frame_ms,
                     silence_timeout_ms=silence_timeout_ms,
                     max_capture_ms=max_capture_ms,
-                    rms_threshold=self._rms_threshold,
+                    rms_threshold=current_rms_threshold,
                     pre_roll_ms=self._pre_roll_ms,
                     adaptive_noise_floor=self._adaptive_noise_floor,
+                    pre_gain=current_pre_gain,
                     cancel_event=self._cancel_event,
                 )
         except Exception:
@@ -537,6 +608,494 @@ class SoundDeviceAudioCapture:
         return normalize_pcm16_gain(raw_pcm)
 
 
+class ContinuousNumbanaListener:
+    """Single-stream continuous VAD + STT wake listener for zero dead-zone ``Numbana`` wake.
+
+    Implements ``WakeWordListenerPort`` plus an optional ``on_inline_command(command, full_text)``
+    callback so one-breath utterances like ``"Numbana, abrí Spotify y bajá el volumen"`` execute
+    immediately without closing/reopening the microphone stream.
+    """
+
+    def __init__(
+        self,
+        *,
+        stt: SpeechToTextPort,
+        assistant_name: str = "Numbana",
+        language: str = "es",
+        on_inline_command: OnInlineCommand | None = None,
+        on_command: OnInlineCommand | None = None,
+        sample_rate_hz: int = DEFAULT_SAMPLE_RATE_HZ,
+        channels: int = DEFAULT_CHANNELS,
+        frame_ms: int = DEFAULT_FRAME_MS,
+        pre_roll_ms: int = DEFAULT_PRE_ROLL_MS,
+        silence_timeout_ms: int = DEFAULT_NUMBANA_SILENCE_MS,
+        max_burst_ms: int = DEFAULT_NUMBANA_MAX_BURST_MS,
+        min_speech_ms: int = DEFAULT_NUMBANA_MIN_SPEECH_MS,
+        rms_threshold: float = DEFAULT_RMS_THRESHOLD,
+        pre_gain: float = DEFAULT_PRE_GAIN,
+        adaptive_noise_floor: bool = True,
+        device: int | str | None = None,
+        sd_loader: SoundDeviceLoader | None = None,
+    ) -> None:
+        self._stt = stt
+        self._assistant_name = str(assistant_name or "Numbana").strip() or "Numbana"
+        self._language = str(language or "es").strip() or "es"
+        self._on_inline_command: OnInlineCommand | None = on_inline_command or on_command
+        self._sample_rate_hz = int(sample_rate_hz)
+        self._channels = int(channels)
+        self._frame_ms = max(10, int(frame_ms))
+        self._pre_roll_ms = max(0, int(pre_roll_ms))
+        self._silence_timeout_ms = max(150, int(silence_timeout_ms))
+        self._max_burst_ms = max(1000, int(max_burst_ms))
+        self._min_speech_ms = max(self._frame_ms, int(min_speech_ms))
+        self._rms_threshold = max(20.0, min(2000.0, float(rms_threshold)))
+        self._pre_gain = max(0.5, min(6.0, float(pre_gain)))
+        self._adaptive_noise_floor = bool(adaptive_noise_floor)
+        self._device: int | str | None = _normalize_device_spec(device)
+        self._sd_loader: SoundDeviceLoader = sd_loader or _default_sounddevice_loader
+
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._paused_event = threading.Event()
+        self._resume_signal = threading.Event()
+        self._resume_signal.set()
+        self._stream_closed_event = threading.Event()
+        self._stream_closed_event.set()
+
+        self._running: bool = False
+        self._thread: threading.Thread | None = None
+        self._active_stream: Any | None = None
+        self._on_detected: OnWakeDetected | None = None
+
+    def _load_sounddevice(self) -> Any | None:
+        try:
+            return self._sd_loader()
+        except Exception:
+            logger.debug("sounddevice loader failed in ContinuousNumbanaListener.", exc_info=True)
+            return None
+
+    def _has_input_device(self, sd: Any) -> bool:
+        try:
+            devices = sd.query_devices()
+        except Exception:
+            return False
+        if isinstance(devices, dict):
+            return int(devices.get("max_input_channels", 0)) > 0
+        try:
+            return any(int(dev.get("max_input_channels", 0)) > 0 for dev in devices)
+        except Exception:
+            return False
+
+    @property
+    def assistant_name(self) -> str:
+        with self._lock:
+            return self._assistant_name
+
+    @property
+    def is_available(self) -> bool:
+        sd = self._load_sounddevice()
+        if sd is None or not self._has_input_device(sd):
+            return False
+        return bool(getattr(self._stt, "is_available", True))
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._running and self._thread is not None and self._thread.is_alive()
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused_event.is_set()
+
+    def set_on_inline_command(self, callback: OnInlineCommand | None) -> None:
+        with self._lock:
+            self._on_inline_command = callback
+
+    def configure(
+        self,
+        *,
+        assistant_name: Any = _UNSET,
+        language: Any = _UNSET,
+        device: Any = _UNSET,
+        rms_threshold: Any = _UNSET,
+        pre_gain: Any = _UNSET,
+        silence_timeout_ms: Any = _UNSET,
+    ) -> None:
+        """Hot-update Numbana continuous listener settings (restarts stream if device changed)."""
+        needs_restart = False
+        with self._lock:
+            was_running = self.is_running
+            on_detected = self._on_detected
+
+            if assistant_name is not _UNSET and assistant_name is not None:
+                cleaned = str(assistant_name).strip()
+                if cleaned:
+                    self._assistant_name = cleaned
+            if language is not _UNSET and language is not None:
+                cleaned_lang = str(language).strip()
+                if cleaned_lang:
+                    self._language = cleaned_lang
+            if rms_threshold is not _UNSET and rms_threshold is not None:
+                self._rms_threshold = max(20.0, min(2000.0, float(rms_threshold)))
+            if pre_gain is not _UNSET and pre_gain is not None:
+                self._pre_gain = max(0.5, min(6.0, float(pre_gain)))
+            if silence_timeout_ms is not _UNSET and silence_timeout_ms is not None:
+                self._silence_timeout_ms = max(150, int(silence_timeout_ms))
+            if device is not _UNSET:
+                normalized_dev = _normalize_device_spec(device)
+                if normalized_dev != self._device:
+                    self._device = normalized_dev
+                    needs_restart = True
+
+        if was_running and needs_restart and on_detected is not None:
+            self.stop()
+            self.start(on_detected)
+
+    def reconfigure(
+        self,
+        *,
+        wake_word: Any = _UNSET,
+        threshold: Any = _UNSET,
+        device: Any = _UNSET,
+        assistant_name: Any = _UNSET,
+        rms_threshold: Any = _UNSET,
+        pre_gain: Any = _UNSET,
+    ) -> None:
+        """Compatibility alias matching ``OpenWakeWordListener.reconfigure``."""
+        _ = (wake_word, threshold)
+        self.configure(
+            assistant_name=assistant_name,
+            device=device,
+            rms_threshold=rms_threshold,
+            pre_gain=pre_gain,
+        )
+
+    def start(
+        self,
+        on_detected: OnWakeDetected,
+        on_inline_command: OnInlineCommand | None = None,
+    ) -> bool:
+        with self._lock:
+            if self.is_running:
+                self.stop()
+
+            sd = self._load_sounddevice()
+            if sd is None or not self._has_input_device(sd):
+                logger.info("ContinuousNumbanaListener cannot start: microphone unavailable.")
+                return False
+
+            if not getattr(self._stt, "is_available", True):
+                logger.info("ContinuousNumbanaListener cannot start: STT unavailable.")
+                return False
+
+            self._on_detected = on_detected
+            if on_inline_command is not None:
+                self._on_inline_command = on_inline_command
+            self._stop_event.clear()
+            self._paused_event.clear()
+            self._resume_signal.set()
+            self._stream_closed_event.clear()
+            self._running = True
+
+            ready_event = threading.Event()
+            thread = threading.Thread(
+                target=self._listen_loop,
+                args=(sd, on_detected, ready_event),
+                name="ContinuousNumbanaListener",
+                daemon=True,
+            )
+            self._thread = thread
+            thread.start()
+
+        ready_event.wait(timeout=2.0)
+        return self.is_running
+
+    def stop(self) -> None:
+        with self._lock:
+            thread = self._thread
+            stream = self._active_stream
+            self._stop_event.set()
+            self._paused_event.clear()
+            self._resume_signal.set()
+
+        if stream is not None:
+            self._abort_stream_safely(stream)
+
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=2.0)
+
+        with self._lock:
+            self._running = False
+            self._thread = None
+            self._active_stream = None
+            self._stream_closed_event.set()
+
+    def pause(self) -> None:
+        """Pause mic listening cleanly (e.g. while Numbana speaks TTS or captures follow-up)."""
+        self._paused_event.set()
+        self._resume_signal.clear()
+
+        if threading.current_thread() is self._thread:
+            return
+
+        if not self._stream_closed_event.wait(timeout=0.35):
+            with self._lock:
+                stream = self._active_stream
+            if stream is not None:
+                self._abort_stream_safely(stream)
+            self._stream_closed_event.wait(timeout=0.5)
+
+    def resume(self) -> None:
+        """Resume continuous listening and reopen the single audio stream."""
+        self._paused_event.clear()
+        self._resume_signal.set()
+
+    def _resolve_capture_samplerate(self, sd: Any, device: int | str | None) -> int:
+        info: Any | None = None
+        try:
+            if device is not None:
+                try:
+                    info = sd.query_devices(device, "input")
+                except TypeError:
+                    info = sd.query_devices(device)
+            else:
+                info = sd.query_devices(kind="input")
+        except Exception:
+            info = None
+
+        if isinstance(info, dict):
+            raw_rate = info.get("default_samplerate")
+            if raw_rate is not None:
+                try:
+                    rate = int(round(float(raw_rate)))
+                    if 8_000 <= rate <= 192_000:
+                        return rate
+                except Exception:
+                    pass
+        return self._sample_rate_hz
+
+    @staticmethod
+    def _abort_stream_safely(stream: Any) -> None:
+        for method_name in ("abort", "close"):
+            fn = getattr(stream, method_name, None)
+            if callable(fn):
+                try:
+                    fn()
+                    return
+                except Exception:
+                    logger.debug("Stream.%s() failed during stop/pause.", method_name)
+
+    def _handle_speech_burst(
+        self,
+        raw_pcm: bytes,
+        capture_rate_hz: int,
+        on_detected: OnWakeDetected,
+    ) -> None:
+        if not raw_pcm or self._stop_event.is_set() or self._paused_event.is_set():
+            return
+
+        pcm_16k = (
+            resample_pcm16_mono(raw_pcm, capture_rate_hz, self._sample_rate_hz)
+            if capture_rate_hz != self._sample_rate_hz
+            else raw_pcm
+        )
+        pcm_16k = normalize_pcm16_gain(pcm_16k)
+        if not pcm_16k:
+            return
+
+        with self._lock:
+            language = self._language
+            assistant_name = self._assistant_name
+            on_inline = self._on_inline_command
+
+        try:
+            result = self._stt.transcribe(
+                pcm_16k,
+                sample_rate_hz=self._sample_rate_hz,
+                language=language,
+            )
+        except Exception:
+            logger.debug("ContinuousNumbanaListener STT transcribe failed.", exc_info=True)
+            return
+
+        if self._stop_event.is_set() or self._paused_event.is_set():
+            return
+
+        transcript = str(getattr(result, "text", "") or "").strip()
+        if not transcript:
+            return
+
+        matched, remainder = extract_numbana_wake_command(
+            transcript,
+            assistant_name=assistant_name,
+        )
+        if not matched:
+            return
+
+        if remainder:
+            if on_inline is not None:
+                try:
+                    on_inline(remainder, transcript)
+                except Exception:
+                    logger.exception("Error inside ContinuousNumbanaListener inline callback.")
+                return
+            # Fallback if no inline handler was registered: notify wake detection
+            try:
+                on_detected(assistant_name, 1.0)
+            except Exception:
+                logger.exception("Error inside ContinuousNumbanaListener detected callback.")
+            return
+
+        try:
+            on_detected(assistant_name, 1.0)
+        except Exception:
+            logger.exception("Error inside ContinuousNumbanaListener detected callback.")
+
+    def _listen_loop(
+        self,
+        sd: Any,
+        on_detected: OnWakeDetected,
+        ready_event: threading.Event,
+    ) -> None:
+        try:
+            while not self._stop_event.is_set():
+                if self._paused_event.is_set():
+                    self._stream_closed_event.set()
+                    ready_event.set()
+                    self._resume_signal.wait(timeout=0.05)
+                    continue
+
+                with self._lock:
+                    current_device = self._device
+
+                capture_rate_hz = self._resolve_capture_samplerate(sd, current_device)
+                samples_per_frame = max(1, (capture_rate_hz * self._frame_ms) // 1000)
+                pre_roll_capacity = max(0, self._pre_roll_ms // self._frame_ms)
+                pre_roll: deque[bytes] = (
+                    deque(maxlen=pre_roll_capacity) if pre_roll_capacity > 0 else deque()
+                )
+                burst_frames: list[bytes] = []
+                in_speech = False
+                speech_ms = 0
+                burst_ms = 0
+                silence_ms = 0
+                noise_floor: float | None = None
+
+                self._stream_closed_event.clear()
+                try:
+                    stream = sd.RawInputStream(
+                        samplerate=capture_rate_hz,
+                        blocksize=samples_per_frame,
+                        channels=self._channels,
+                        dtype="int16",
+                        device=current_device,
+                    )
+                    with self._lock:
+                        self._active_stream = stream
+
+                    with stream:
+                        ready_event.set()
+                        while not self._stop_event.is_set() and not self._paused_event.is_set():
+                            try:
+                                data, _overflowed = stream.read(samples_per_frame)
+                            except Exception:
+                                if self._stop_event.is_set() or self._paused_event.is_set():
+                                    break
+                                logger.warning(
+                                    "ContinuousNumbanaListener read error; reopening.",
+                                    exc_info=True,
+                                )
+                                break
+
+                            if self._stop_event.is_set() or self._paused_event.is_set():
+                                break
+
+                            raw_bytes = bytes(data)
+                            if not raw_bytes:
+                                if self._stop_event.is_set() or self._paused_event.is_set():
+                                    break
+                                time.sleep(0.005)
+                                continue
+
+                            with self._lock:
+                                current_pre_gain = self._pre_gain
+                                current_rms_thresh = self._rms_threshold
+                                current_silence_ms = self._silence_timeout_ms
+
+                            boosted = apply_pcm16_pre_gain(raw_bytes, current_pre_gain)
+                            if not boosted:
+                                continue
+
+                            rms = compute_pcm16_rms(boosted)
+                            effective_threshold = current_rms_thresh
+                            if self._adaptive_noise_floor and noise_floor is not None:
+                                effective_threshold = max(effective_threshold, noise_floor * 2.0)
+
+                            is_speech = rms >= effective_threshold
+                            if not in_speech:
+                                if is_speech:
+                                    in_speech = True
+                                    burst_frames = list(pre_roll)
+                                    pre_roll.clear()
+                                    burst_frames.append(boosted)
+                                    speech_ms = self._frame_ms
+                                    burst_ms = self._frame_ms
+                                    silence_ms = 0
+                                else:
+                                    if self._adaptive_noise_floor:
+                                        noise_floor = (
+                                            rms
+                                            if noise_floor is None
+                                            else (0.85 * noise_floor + 0.15 * rms)
+                                        )
+                                    if pre_roll_capacity > 0:
+                                        pre_roll.append(boosted)
+                            else:
+                                burst_frames.append(boosted)
+                                burst_ms += self._frame_ms
+                                if is_speech:
+                                    speech_ms += self._frame_ms
+                                    silence_ms = 0
+                                else:
+                                    silence_ms += self._frame_ms
+
+                                if (
+                                    silence_ms >= current_silence_ms
+                                    or burst_ms >= self._max_burst_ms
+                                ):
+                                    completed_pcm = b"".join(burst_frames)
+                                    completed_speech_ms = speech_ms
+                                    burst_frames = []
+                                    in_speech = False
+                                    speech_ms = 0
+                                    burst_ms = 0
+                                    silence_ms = 0
+                                    if completed_speech_ms >= self._min_speech_ms:
+                                        self._handle_speech_burst(
+                                            completed_pcm,
+                                            capture_rate_hz,
+                                            on_detected,
+                                        )
+                except Exception:
+                    ready_event.set()
+                    if not self._stop_event.is_set() and not self._paused_event.is_set():
+                        logger.warning(
+                            "Failed to open ContinuousNumbanaListener stream; retrying briefly.",
+                            exc_info=True,
+                        )
+                        self._stop_event.wait(timeout=0.25)
+                finally:
+                    with self._lock:
+                        self._active_stream = None
+                    self._stream_closed_event.set()
+        finally:
+            ready_event.set()
+            with self._lock:
+                self._running = False
+                self._active_stream = None
+            self._stream_closed_event.set()
+
+
 def create_audio_capture(
     *,
     sample_rate_hz: int = DEFAULT_SAMPLE_RATE_HZ,
@@ -544,6 +1103,7 @@ def create_audio_capture(
     frame_ms: int = DEFAULT_FRAME_MS,
     pre_roll_ms: int = DEFAULT_PRE_ROLL_MS,
     rms_threshold: float = DEFAULT_RMS_THRESHOLD,
+    pre_gain: float = DEFAULT_PRE_GAIN,
     adaptive_noise_floor: bool = True,
     device: int | str | None = None,
     sd_loader: SoundDeviceLoader | None = None,
@@ -555,6 +1115,7 @@ def create_audio_capture(
         frame_ms=frame_ms,
         pre_roll_ms=pre_roll_ms,
         rms_threshold=rms_threshold,
+        pre_gain=pre_gain,
         adaptive_noise_floor=adaptive_noise_floor,
         device=device,
         sd_loader=sd_loader,

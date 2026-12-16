@@ -482,10 +482,11 @@ def test_adjust_volume_uses_pre_ducking_volume_and_does_not_overwrite_on_finally
     assert action is not None
     assert action.status == "executed"
     assert action.tool_name == "adjust_volume"
-    # Ducked 0.50 -> 0.20, then computed 0.50 + 0.10 = 0.60 (NOT 0.20 + 0.10 = 0.30!),
-    # and finally did NOT restore 0.50.
+    # Ducked 0.50 -> 0.20 during capture, restored to 0.50 right after capture so TTS is audible,
+    # then computed 0.50 + 0.10 = 0.60 (NOT 0.20 + 0.10 = 0.30!) without overwriting in finally.
     assert audio.set_volume_calls == [
         (0.20, "master", True),
+        (0.50, "master", True),
         (0.60, "master", True),
     ]
     assert audio.get_state().volume == pytest.approx(0.60)
@@ -504,6 +505,7 @@ def test_set_volume_explicit_target_opera_does_not_restore_old_volume() -> None:
     assert action.tool_name == "set_volume"
     assert audio.set_volume_calls == [
         (0.20, "master", True),
+        (0.75, "master", True),
         (0.40, "opera.exe", True),
     ]
     assert audio.get_state().volume == pytest.approx(0.40)
@@ -593,7 +595,7 @@ def test_confirm_plan_confirmed_via_voice_si_executes_handler() -> None:
                 summary="Cerrar discord.exe",
             ),
         ),
-        spoken_response="¿Confirmás cerrar Discord?",
+        spoken_response="¿Confirmas cerrar Discord?",
     )
     planner = FakeIntentPlanner(confirm_plan)
     orch, *_ = _make_stack(
@@ -769,6 +771,7 @@ def test_lifecycle_hotkey_and_trigger_listen_async_guards() -> None:
     assert set(status.keys()) == {
         "enabled",
         "state",
+        "assistant_name",
         "stt_available",
         "mic_available",
         "ptt_hotkey",
@@ -776,16 +779,25 @@ def test_lifecycle_hotkey_and_trigger_listen_async_guards() -> None:
         "whisper_model",
         "stt_provider",
         "groq_api_key_set",
+        "spotify_credentials_set",
         "input_device",
         "ducking_enabled",
         "wake_word_enabled",
         "wake_word",
+        "wake_word_mode",
+        "wake_word_threshold",
         "wake_word_available",
+        "mic_rms_threshold",
+        "mic_gain",
+        "tts_enabled",
+        "tts_voice",
+        "tts_available",
         "llm_available",
         "llm_provider",
         "os_actions_available",
         "last_transcript",
         "last_action",
+        "last_reply",
         "pending_confirmation",
     }
     assert status["ptt_hotkey"] == "ctrl+shift+v"
@@ -1356,3 +1368,704 @@ def test_wakeword_pause_resume_around_capture_detection_and_hot_config() -> None
     orch.stop()
     assert os_exec.stop_count == 1
     assert orch.state is VoiceState.OFF
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: Numbana TTS, Anti-Echo, Conversational Replies & Continuous Listener
+# ---------------------------------------------------------------------------
+
+
+class FakeTTS:
+    def __init__(self, *, available: bool = True) -> None:
+        self._available = available
+        self.is_speaking = False
+        self.spoken: list[tuple[str, str, bool]] = []
+        self.configure_calls: list[dict[str, Any]] = []
+        self.stop_count = 0
+
+    @property
+    def is_available(self) -> bool:
+        return self._available
+
+    def speak(self, text: str, *, language: str = "es", blocking: bool = False) -> bool:
+        self.spoken.append((text, language, blocking))
+        return True
+
+    def configure(self, *, voice: str | None = None, enabled: bool | None = None) -> None:
+        self.configure_calls.append({"voice": voice, "enabled": enabled})
+
+    def stop(self) -> None:
+        self.stop_count += 1
+        self.is_speaking = False
+
+
+class FakeNumbanaListener:
+    def __init__(self, *, available: bool = True) -> None:
+        self._available = available
+        self._running = False
+        self.on_detected: Callable[[str, float], None] | None = None
+        self.on_inline_command: Callable[[str, str], None] | None = None
+        self.events: list[str] = []
+        self.configure_calls: list[dict[str, Any]] = []
+
+    @property
+    def is_available(self) -> bool:
+        return self._available
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    def configure(
+        self,
+        *,
+        assistant_name: str | None = None,
+        device: int | str | None = None,
+        rms_threshold: float | None = None,
+        pre_gain: float | None = None,
+        language: str | None = None,
+    ) -> None:
+        self.configure_calls.append(
+            {
+                "assistant_name": assistant_name,
+                "device": device,
+                "rms_threshold": rms_threshold,
+                "pre_gain": pre_gain,
+                "language": language,
+            }
+        )
+
+    def start(
+        self,
+        on_detected: Callable[[str, float], None],
+        on_inline_command: Callable[[str, str], None] | None = None,
+    ) -> bool:
+        if not self._available:
+            return False
+        self._running = True
+        self.on_detected = on_detected
+        self.on_inline_command = on_inline_command
+        self.events.append("start")
+        return True
+
+    def stop(self) -> None:
+        self._running = False
+        self.events.append("stop")
+
+    def pause(self) -> None:
+        self.events.append("pause")
+
+    def resume(self) -> None:
+        self.events.append("resume")
+
+
+def test_numbana_conversational_reply_tool_tts_and_confirm_prompt() -> None:
+    tts = FakeTTS(available=True)
+    os_exec = FakeOSExecutor(supported_tools={"system_info", "close_app"})
+    os_exec.execute_tool = lambda name, args: OSActionResult(  # type: ignore[method-assign]
+        ok=True,
+        message="Son las 19:05." if name == "system_info" else f"{name} ok",
+    )
+
+    conv_plan = ActionPlan(
+        source="llm_planner",
+        transcript="hola numbana como estas",
+        calls=(),
+        spoken_response="¡Hola! Todo bien por aquí, ¿en qué te ayudo?",
+    )
+    planner = FakeIntentPlanner(conv_plan)
+    base_orch, mic, stt, audio, _, _, _, pub, clock = _make_stack(
+        voice_cfg=VoiceConfig(
+            enabled=True,
+            tts_enabled=True,
+            tts_voice="es-CO-SalomeNeural",
+            language="es",
+        ),
+        intent_planner=planner,
+    )
+    orch = VoiceOrchestrator(
+        audio_capture=mic,
+        stt=stt,
+        audio_controller=audio,
+        command_dispatcher=base_orch._command_dispatcher,
+        config=base_orch.config,
+        event_publisher=pub,
+        intent_planner=planner,
+        clock_ms_fn=clock,
+        tts=tts,
+        os_executor=os_exec,
+    )
+
+    # 1. Conversational spoken-only reply -> SAFE executed + TTS spoken
+    act_conv = orch.trigger_text_command("hola numbana como estas")
+    assert act_conv.tool_name == "conversation"
+    assert act_conv.risk is ActionRisk.SAFE
+    assert act_conv.status == "executed"
+    assert act_conv.summary == "¡Hola! Todo bien por aquí, ¿en qué te ayudo?"
+    assert orch.get_status()["last_reply"] == "¡Hola! Todo bien por aquí, ¿en qué te ayudo?"
+    assert tts.spoken[-1] == ("¡Hola! Todo bien por aquí, ¿en qué te ayudo?", "es", False)
+
+    # 2. SAFE tool plan with dynamic system_info detail -> speaks actual time
+    act_time = orch.trigger_text_command("qué hora es")
+    assert act_time.tool_name == "system_info"
+    assert act_time.status == "executed"
+    assert orch.get_status()["last_reply"] == "Son las 19:05."
+    assert tts.spoken[-1] == ("Son las 19:05.", "es", False)
+
+    # 3. SAFE volume plan -> speaks plan.spoken_response
+    act_vol = orch.trigger_text_command("poné el volumen al 40")
+    assert act_vol.tool_name == "set_volume"
+    assert act_vol.status == "executed"
+    assert "40%" in orch.get_status()["last_reply"]
+    assert tts.spoken[-1][0] == orch.get_status()["last_reply"]
+
+    # 4. CONFIRM plan -> speaks crisp confirmation prompt without .exe
+    act_confirm = orch.trigger_text_command("cerrá discord")
+    assert act_confirm.status == "awaiting_confirmation"
+    assert orch.get_status()["last_reply"] == "¿Confirmo cerrar discord?"
+    assert ".exe" not in orch.get_status()["last_reply"]
+    assert tts.spoken[-1][0] == orch.get_status()["last_reply"]
+
+    # 5. Standalone wake greeting uses neutral/Colombian Spanish tuteo
+    spoke_greeting = threading.Event()
+    orig_speak = tts.speak
+
+    def _track_greeting(text: str, *, language: str = "es", blocking: bool = False) -> bool:
+        ok = orig_speak(text, language=language, blocking=blocking)
+        if text == "¿Sí, dime?":
+            spoke_greeting.set()
+        return ok
+
+    tts.speak = _track_greeting  # type: ignore[method-assign]
+    orch._on_numbana_standalone_wake("numbana", 0.99)
+    assert spoke_greeting.wait(timeout=2.0)
+    assert ("¿Sí, dime?", "es", True) in tts.spoken
+    for _ in range(100):
+        if not orch.is_busy:
+            break
+        threading.Event().wait(0.01)
+
+
+def test_numbana_anti_echo_speaking_hook_pauses_and_resumes_wake_listener() -> None:
+    tts = FakeTTS(available=True)
+    numbana = FakeNumbanaListener(available=True)
+    openwake = FakeWakeWordListener(available=True)
+
+    base_orch, mic, stt, audio, _, _, _, pub, clock = _make_stack(
+        voice_cfg=VoiceConfig(
+            enabled=True,
+            wake_word_enabled=True,
+            wake_word_mode="numbana",
+            tts_enabled=True,
+        ),
+    )
+    orch = VoiceOrchestrator(
+        audio_capture=mic,
+        stt=stt,
+        audio_controller=audio,
+        command_dispatcher=base_orch._command_dispatcher,
+        config=base_orch.config,
+        event_publisher=pub,
+        clock_ms_fn=clock,
+        tts=tts,
+        wakeword_listener=openwake,
+        numbana_listener=numbana,
+    )
+
+    orch.start()
+    assert orch.state is VoiceState.LISTENING_WAKE
+    assert numbana.is_running is True
+    assert openwake.is_running is False
+
+    # Speaking starts -> pauses wake listener and transitions to SPEAKING
+    orch.on_tts_speaking_changed(True)
+    assert orch.state is VoiceState.SPEAKING
+    assert numbana.events[-1] == "pause"
+
+    # Speaking finishes (not busy) -> resumes wake listener and returns to LISTENING_WAKE
+    orch.on_tts_speaking_changed(False)
+    assert orch.state is VoiceState.LISTENING_WAKE
+    assert numbana.events[-1] == "resume"
+
+    # If busy_lock is held (capturing), speaking=False must NOT resume wake listener
+    resume_count_before = numbana.events.count("resume")
+    assert orch._busy_lock.acquire(blocking=False)
+    try:
+        orch.on_tts_speaking_changed(False)
+    finally:
+        orch._busy_lock.release()
+    assert numbana.events.count("resume") == resume_count_before
+
+    # Without active wake listener, speaking=False returns to IDLE
+    orch.update_config(
+        AppConfig(
+            voice=VoiceConfig(
+                enabled=True,
+                wake_word_enabled=True,
+                wake_word_mode="off",
+                tts_enabled=True,
+            )
+        )
+    )
+    assert numbana.is_running is False
+    assert orch.state is VoiceState.IDLE
+    orch.on_tts_speaking_changed(True)
+    assert orch.state is VoiceState.SPEAKING
+    orch.on_tts_speaking_changed(False)
+    assert orch.state is VoiceState.IDLE
+
+
+def test_numbana_inline_one_breath_command_and_hot_mic_tts_config_updates() -> None:
+    class FullConfigurableMic(FakeMic):
+        def __init__(self) -> None:
+            super().__init__()
+            self.configure_calls: list[dict[str, Any]] = []
+
+        def configure(
+            self,
+            device: int | str | None = None,
+            rms_threshold: float | None = None,
+            pre_gain: float | None = None,
+        ) -> None:
+            self.configure_calls.append(
+                {
+                    "device": device,
+                    "rms_threshold": rms_threshold,
+                    "pre_gain": pre_gain,
+                }
+            )
+
+    mic = FullConfigurableMic()
+    tts = FakeTTS(available=True)
+    numbana = FakeNumbanaListener(available=True)
+    openwake = FakeWakeWordListener(available=True)
+
+    base_orch, _, stt, audio, _, _, _, pub, clock = _make_stack(
+        voice_cfg=VoiceConfig(
+            enabled=True,
+            wake_word_enabled=True,
+            wake_word_mode="numbana",
+            tts_enabled=True,
+            tts_voice="es-CO-SalomeNeural",
+            mic_gain=1.8,
+            mic_rms_threshold=140.0,
+        ),
+    )
+    orch = VoiceOrchestrator(
+        audio_capture=mic,
+        stt=stt,
+        audio_controller=audio,
+        command_dispatcher=base_orch._command_dispatcher,
+        config=base_orch.config,
+        event_publisher=pub,
+        clock_ms_fn=clock,
+        tts=tts,
+        wakeword_listener=openwake,
+        numbana_listener=numbana,
+    )
+
+    orch.start()
+    assert numbana.is_running is True
+    assert openwake.is_running is False
+    assert numbana.on_inline_command is not None
+
+    # One-breath inline command executes directly without opening a second mic capture
+    numbana.on_inline_command("poné el volumen al 40", "Numbana, poné el volumen al 40")
+    for _ in range(100):
+        if audio.set_volume_calls and not orch.is_busy:
+            break
+        threading.Event().wait(0.01)
+
+    assert mic.capture_calls == []
+    assert audio.get_state().volume == pytest.approx(0.40)
+    assert orch.get_status()["last_transcript"]["text"] == "Numbana, poné el volumen al 40"
+    assert orch.get_status()["tts_available"] is True
+    assert tts.spoken[-1][0] == "Volumen al 40%."
+
+    # Hot config update switches to openwakeword and configures mic + TTS
+    orch.update_config(
+        AppConfig(
+            voice=VoiceConfig(
+                enabled=True,
+                wake_word_enabled=True,
+                wake_word_mode="openwakeword",
+                wake_word="alexa",
+                input_device="3",
+                mic_rms_threshold=220.0,
+                mic_gain=2.4,
+                tts_enabled=True,
+                tts_voice="es-AR-ElenaNeural",
+            )
+        )
+    )
+    assert mic.configure_calls[-1] == {
+        "device": "3",
+        "rms_threshold": 220.0,
+        "pre_gain": 2.4,
+    }
+    assert tts.configure_calls[-1] == {
+        "voice": "es-AR-ElenaNeural",
+        "enabled": True,
+    }
+    assert numbana.is_running is False
+    assert openwake.is_running is True
+    assert orch.state is VoiceState.LISTENING_WAKE
+
+    # Stop cleanly stops wake listeners and TTS
+    orch.stop()
+    assert openwake.is_running is False
+    assert tts.stop_count == 1
+    assert orch.state is VoiceState.OFF
+
+
+def test_auto_confirm_listen_speaks_blocking_prompt_opens_followup_and_executes_on_si() -> None:
+    confirm_done = threading.Event()
+    timeline: list[str] = []
+    executed_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class SequenceSTT(FakeSTT):
+        def __init__(self, responses: list[str]) -> None:
+            super().__init__(transcript="")
+            self._responses = list(responses)
+
+        def transcribe(
+            self,
+            audio_pcm16: bytes,
+            *,
+            sample_rate_hz: int = 16000,
+            language: str = "es",
+        ) -> TranscriptionResult:
+            self.transcribe_calls.append((audio_pcm16, sample_rate_hz, language))
+            text = self._responses.pop(0) if self._responses else ""
+            return TranscriptionResult(
+                text=text,
+                language=language,
+                confidence=0.96,
+                latency_ms=25.0,
+            )
+
+    class TrackingOSExecutor(FakeOSExecutor):
+        def execute_tool(self, tool_name: str, args: Mapping[str, Any]) -> OSActionResult:
+            executed_calls.append((tool_name, dict(args)))
+            confirm_done.set()
+            return OSActionResult(ok=True, message="Cerrando 2 ventanas abiertas.")
+
+    clock = FakeClock(start_ms=10_000)
+
+    class BlockingClockTTS(FakeTTS):
+        def speak(self, text: str, *, language: str = "es", blocking: bool = False) -> bool:
+            timeline.append(f"tts:{blocking}:{text}")
+            if blocking:
+                # Simulate TTS taking 3 seconds before finishing
+                clock.advance(3000)
+            return super().speak(text, language=language, blocking=blocking)
+
+    base_orch, _, _, audio, _, _, _, pub, _ = _make_stack(
+        voice_cfg=VoiceConfig(
+            enabled=True,
+            tts_enabled=True,
+            confirmation_timeout_ms=5000,
+        )
+    )
+    stt = SequenceSTT(["sí"])
+    mic = FakeMic(on_capture=lambda: timeline.append("capture:confirmation"))
+    tts = BlockingClockTTS(available=True)
+    os_exec = TrackingOSExecutor()
+    numbana = FakeNumbanaListener(available=True)
+
+    orch = VoiceOrchestrator(
+        audio_capture=mic,
+        stt=stt,
+        audio_controller=audio,
+        command_dispatcher=base_orch._command_dispatcher,
+        config=AppConfig(
+            voice=VoiceConfig(
+                enabled=True,
+                wake_word_enabled=True,
+                wake_word_mode="numbana",
+                tts_enabled=True,
+                confirmation_timeout_ms=5000,
+            )
+        ),
+        event_publisher=pub,
+        clock_ms_fn=clock,
+        tts=tts,
+        os_executor=os_exec,
+        numbana_listener=numbana,
+        auto_confirm_listen=True,
+    )
+    orch.start()
+    assert numbana.on_inline_command is not None
+
+    # Trigger a CONFIRM command via inline Numbana flow -> should speak blocking prompt,
+    # then automatically open follow-up listen cycle that hears "sí" and executes close_app!
+    numbana.on_inline_command(
+        "cierra todas las ventanas del computador",
+        "Numbana, cierra todas las ventanas del computador",
+    )
+    assert confirm_done.wait(timeout=3.0)
+    for _ in range(100):
+        if not orch.is_busy and orch.state is VoiceState.LISTENING_WAKE:
+            break
+        threading.Event().wait(0.01)
+
+    assert mic.capture_calls == [(500, 3500)]
+    assert executed_calls == [("close_app", {"app_name": "todas las ventanas del computador"})]
+    # Blocking prompt happened BEFORE confirmation mic capture
+    prompt_idx = next(
+        i for i, item in enumerate(timeline) if item.startswith("tts:True:¿Confirmo")
+    )
+    capture_idx = timeline.index("capture:confirmation")
+    assert prompt_idx < capture_idx
+    # Spoken ack after confirmation execution uses the tool's Spanish result message
+    assert tts.spoken[-1][0] == "Cerrando 2 ventanas abiertas."
+    assert orch.get_status()["last_reply"] == "Cerrando 2 ventanas abiertas."
+    assert orch.get_status()["pending_confirmation"] is None
+
+    # Cancellation also speaks "Cancelado."
+    orch_cancel = VoiceOrchestrator(
+        audio_capture=FakeMic(),
+        stt=FakeSTT(),
+        audio_controller=audio,
+        command_dispatcher=base_orch._command_dispatcher,
+        config=AppConfig(voice=VoiceConfig(enabled=True, tts_enabled=True)),
+        event_publisher=pub,
+        clock_ms_fn=clock,
+        tts=tts,
+        os_executor=os_exec,
+        auto_confirm_listen=False,
+    )
+    orch_cancel.trigger_text_command("cerrá discord")
+    cancelled = orch_cancel.resolve_pending_confirmation("cancel")
+    assert cancelled is not None
+    assert cancelled.status == "cancelled"
+    assert tts.spoken[-1][0] == "Cancelado."
+    assert orch_cancel.get_status()["last_reply"] == "Cancelado."
+
+    orch.stop()
+
+
+def test_numbana_wake_mode_warms_up_local_stt_even_when_hybrid_uses_groq() -> None:
+    local_loaded = threading.Event()
+
+    class LocalWakeSTT(FakeSTT):
+        def __init__(self) -> None:
+            super().__init__(loaded=False)
+
+        def load(self, model_name: str) -> None:
+            super().load(model_name)
+            local_loaded.set()
+
+    class HybridGroqSTT(FakeSTT):
+        def __init__(self, local_stt: LocalWakeSTT) -> None:
+            super().__init__(loaded=True)
+            self.local_stt = local_stt
+            self.should_warmup_local = False
+
+    local_stt = LocalWakeSTT()
+    hybrid_stt = HybridGroqSTT(local_stt)
+    numbana = FakeNumbanaListener(available=True)
+    numbana._stt = local_stt  # type: ignore[attr-defined]
+
+    base_orch, mic, _, audio, _, _, _, pub, clock = _make_stack()
+    orch = VoiceOrchestrator(
+        audio_capture=mic,
+        stt=hybrid_stt,
+        audio_controller=audio,
+        command_dispatcher=base_orch._command_dispatcher,
+        config=AppConfig(
+            voice=VoiceConfig(
+                enabled=True,
+                wake_word_enabled=True,
+                wake_word_mode="numbana",
+                stt_provider="auto",
+                groq_api_key="gsk_live",
+                whisper_model="base",
+            )
+        ),
+        event_publisher=pub,
+        clock_ms_fn=clock,
+        numbana_listener=numbana,
+        auto_warmup=True,
+    )
+
+    orch.start()
+    assert local_loaded.wait(timeout=2.0)
+    assert local_stt.loaded_models == ["base"]
+    assert hybrid_stt.loaded_models == []
+    orch.stop()
+
+
+def test_failed_action_logs_detail_speaks_detail_and_auto_warmup_prewarms_tts(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    prewarm_done = threading.Event()
+    prewarmed_batches: list[tuple[str, ...]] = []
+
+    class PrewarmableTTS(FakeTTS):
+        def prewarm_phrases(self, phrases: Any) -> int:
+            prewarmed_batches.append(tuple(phrases))
+            prewarm_done.set()
+            return len(phrases)
+
+    class FailingCloseOSExecutor(FakeOSExecutor):
+        def execute_tool(self, tool_name: str, args: Mapping[str, Any]) -> OSActionResult:
+            self.calls.append((tool_name, dict(args)))
+            return OSActionResult(ok=False, message="No encontré Spotify abierto.")
+
+    tts = PrewarmableTTS(available=True)
+    os_exec = FailingCloseOSExecutor()
+    base_orch, mic, stt, audio, _, _, _, pub, clock = _make_stack()
+    orch = VoiceOrchestrator(
+        audio_capture=mic,
+        stt=stt,
+        audio_controller=audio,
+        command_dispatcher=base_orch._command_dispatcher,
+        config=AppConfig(voice=VoiceConfig(enabled=True, tts_enabled=True)),
+        event_publisher=pub,
+        clock_ms_fn=clock,
+        tts=tts,
+        os_executor=os_exec,
+        auto_warmup=True,
+    )
+
+    orch.start()
+    assert prewarm_done.wait(timeout=2.0)
+    assert prewarmed_batches == [("¿Sí, dime?", "Listo.", "Cancelado.")]
+
+    with caplog.at_level("WARNING"):
+        orch.trigger_text_command("cerrar spotify")
+        failed = orch.process_transcript("Sim, Sim.")
+
+    assert failed.status == "failed"
+    assert failed.detail == "No encontré Spotify abierto."
+    assert any("No encontré Spotify abierto." in rec.message for rec in caplog.records)
+    assert tts.spoken[-1] == ("No encontré Spotify abierto.", "es", False)
+    assert orch.get_status()["last_reply"] == "No encontré Spotify abierto."
+    orch.stop()
+
+
+def test_auto_ducking_restores_volume_before_tts_speak_on_confirm_prompt() -> None:
+    volume_during_capture: list[float] = []
+    volume_during_tts: list[float] = []
+    audio_ref: list[FakeAudioController] = []
+
+    class VolumeCheckingTTS(FakeTTS):
+        def speak(self, text: str, *, language: str = "es", blocking: bool = False) -> bool:
+            volume_during_tts.append(audio_ref[0].get_state().volume)
+            return super().speak(text, language=language, blocking=blocking)
+
+    base_orch, mic, stt, audio, _, _, _, pub, clock = _make_stack(
+        initial_volume=0.80,
+        transcript="cerrar spotify",
+        voice_cfg=VoiceConfig(
+            enabled=True,
+            ducking_enabled=True,
+            ducking_level=0.05,
+            tts_enabled=True,
+        ),
+        on_capture=lambda: volume_during_capture.append(audio_ref[0].get_state().volume),
+    )
+    audio_ref.append(audio)
+    tts = VolumeCheckingTTS(available=True)
+    os_exec = FakeOSExecutor()
+
+    orch = VoiceOrchestrator(
+        audio_capture=mic,
+        stt=stt,
+        audio_controller=audio,
+        command_dispatcher=base_orch._command_dispatcher,
+        config=base_orch.config,
+        event_publisher=pub,
+        clock_ms_fn=clock,
+        tts=tts,
+        os_executor=os_exec,
+        auto_confirm_listen=False,
+    )
+
+    action = orch.run_listen_cycle(source="hotkey")
+
+    assert action is not None
+    assert action.status == "awaiting_confirmation"
+    assert action.risk is ActionRisk.CONFIRM
+    # Ducked to 0.05 while capturing mic audio, then restored to 0.80 BEFORE TTS speaks!
+    assert volume_during_capture == [pytest.approx(0.05)]
+    assert volume_during_tts == [pytest.approx(0.80)]
+    assert tts.spoken == [("¿Confirmo cerrar spotify?", "es", True)]
+    # No double-restore in finally
+    assert audio.set_volume_calls == [
+        (0.05, "master", True),
+        (0.80, "master", True),
+    ]
+    assert audio.get_state().volume == pytest.approx(0.80)
+
+
+def test_play_media_speaks_real_matched_track_or_honest_fallback_and_cancel_noop() -> None:
+    tts = FakeTTS(available=True)
+
+    class PlayMediaOSExecutor(FakeOSExecutor):
+        def __init__(self) -> None:
+            super().__init__(supported_tools={"play_media"})
+            self.next_message = "Reproduciendo Sangre Maldita de Mormoth en Spotify."
+
+        def execute_tool(self, tool_name: str, args: Mapping[str, Any]) -> OSActionResult:
+            self.calls.append((tool_name, dict(args)))
+            return OSActionResult(ok=True, message=self.next_message)
+
+    os_exec = PlayMediaOSExecutor()
+    planner = FakeIntentPlanner(
+        ActionPlan(
+            source="llm_planner",
+            transcript="cancelar",
+            calls=(
+                ToolCall(
+                    tool_name="media_command",
+                    args={"command": "PLAY_PAUSE", "target_app": "spotify.exe"},
+                    risk=ActionRisk.SAFE,
+                    summary="Comando PLAY_PAUSE en spotify.exe",
+                ),
+            ),
+            spoken_response="Pausando Spotify.",
+        )
+    )
+    base_orch, mic, stt, audio, _, _, _, pub, clock = _make_stack(
+        voice_cfg=VoiceConfig(enabled=True, tts_enabled=True, language="es"),
+        intent_planner=planner,
+    )
+    orch = VoiceOrchestrator(
+        audio_capture=mic,
+        stt=stt,
+        audio_controller=audio,
+        command_dispatcher=base_orch._command_dispatcher,
+        config=base_orch.config,
+        event_publisher=pub,
+        intent_planner=planner,
+        clock_ms_fn=clock,
+        tts=tts,
+        os_executor=os_exec,
+    )
+
+    # 1. Matched track: speaks real track/artist from play_media instead of raw user query
+    act_match = orch.trigger_text_command("Pon Mormut Sangre Maldita en Spotify.")
+    assert act_match.status == "executed"
+    assert act_match.tool_name == "play_media"
+    assert orch.get_status()["last_reply"] == "Reproduciendo Sangre Maldita de Mormoth en Spotify."
+    assert tts.spoken[-1] == ("Reproduciendo Sangre Maldita de Mormoth en Spotify.", "es", False)
+
+    # 2. No-match fallback: speaks honest search fallback instead of claiming playback started
+    os_exec.next_message = (
+        "No encontré una coincidencia exacta para 'Cancion Falsa' en Spotify; "
+        "te abrí la búsqueda en Spotify."
+    )
+    act_fallback = orch.trigger_text_command("Pon Cancion Falsa en Spotify.")
+    assert act_fallback.status == "executed"
+    assert orch.get_status()["last_reply"] == os_exec.next_message
+    assert tts.spoken[-1] == (os_exec.next_message, "es", False)
+
+    # 3. Standalone 'cancelar' with no pending confirmation must NOT call LLM or PLAY_PAUSE
+    act_cancel = orch.trigger_text_command("cancelar")
+    assert act_cancel.status == "executed"
+    assert act_cancel.tool_name == "conversation"
+    assert orch.get_status()["last_reply"] == "Cancelado."
+    assert tts.spoken[-1] == ("Cancelado.", "es", False)
+    assert planner.calls == []

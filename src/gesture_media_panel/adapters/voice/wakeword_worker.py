@@ -31,9 +31,11 @@ from typing import Any, TextIO
 import numpy as np
 
 from gesture_media_panel.adapters.voice.mic_capture import (
+    DEFAULT_PRE_GAIN,
     DEFAULT_SAMPLE_RATE_HZ,
     _default_sounddevice_loader,
     _normalize_device_spec,
+    apply_pcm16_pre_gain,
     resample_pcm16_mono,
 )
 from gesture_media_panel.adapters.voice.wakeword_listener import (
@@ -134,6 +136,7 @@ def run_worker_loop(
     wake_word: str = DEFAULT_WAKE_WORD,
     threshold: float = DEFAULT_WAKEWORD_THRESHOLD,
     cooldown_s: float = DEFAULT_COOLDOWN_S,
+    pre_gain: float = DEFAULT_PRE_GAIN,
     device: int | str | None = None,
     clock: Callable[[], float] | None = None,
 ) -> int:
@@ -149,6 +152,7 @@ def run_worker_loop(
 
     active_stream: list[Any | None] = [None]
     current_threshold: list[float] = [max(0.0, min(1.0, float(threshold)))]
+    current_pre_gain: list[float] = [max(0.5, min(6.0, float(pre_gain)))]
     cooldown_val = max(0.0, float(cooldown_s))
     last_trigger_s: list[float] = [float("-inf")]
     clock_fn = clock or time.monotonic
@@ -196,6 +200,15 @@ def run_worker_loop(
                             clamped = max(0.0, min(1.0, float(raw_val)))
                             with state_lock:
                                 current_threshold[0] = clamped
+                        except (TypeError, ValueError):
+                            pass
+                elif cmd_type == "pre_gain":
+                    raw_gain = msg.get("pre_gain", msg.get("value"))
+                    if raw_gain is not None:
+                        try:
+                            clamped_gain = max(0.5, min(6.0, float(raw_gain)))
+                            with state_lock:
+                                current_pre_gain[0] = clamped_gain
                         except (TypeError, ValueError):
                             pass
                 elif cmd_type == "shutdown":
@@ -269,6 +282,9 @@ def run_worker_loop(
                         if capture_rate_hz != DEFAULT_SAMPLE_RATE_HZ
                         else raw_bytes
                     )
+                    with state_lock:
+                        gain_val = current_pre_gain[0]
+                    pcm_16k = apply_pcm16_pre_gain(pcm_16k, gain_val)
                     sample_count = len(pcm_16k) // 2
                     if sample_count == 0:
                         continue
@@ -352,6 +368,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Minimum cooldown in seconds between detections / post-resume.",
     )
     parser.add_argument(
+        "--pre-gain",
+        type=float,
+        default=DEFAULT_PRE_GAIN,
+        help="Software pre-gain multiplier [0.5..6.0] applied before inference.",
+    )
+    parser.add_argument(
         "--device",
         default="",
         help="Optional sounddevice input device index or name (empty/default for OS default).",
@@ -406,6 +428,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         wake_word=wake_word,
         threshold=args.threshold,
         cooldown_s=args.cooldown,
+        pre_gain=args.pre_gain,
         device=args.device,
     )
 

@@ -29,6 +29,7 @@ CONFIG_PATH_ENV_VAR: str = "GMP_CONFIG_PATH"
 DEFAULT_APP_DIR_NAME: str = "gesture-media-panel"
 DEFAULT_CONFIG_FILENAME: str = "config.json"
 SUPPORTED_SCHEMA_VERSION: int = 1
+LEGACY_RETIRED_GROQ_LLM_MODEL: str = "llama-3.3-70b-versatile"
 
 
 def resolve_app_data_dir(
@@ -192,6 +193,14 @@ def _parse_voice_config(raw: Any) -> VoiceConfig:
         return VoiceConfig()
     data = _require_mapping(raw, "voice")
     defaults = VoiceConfig()
+    raw_llm_model = _require_str(data.get("llm_model", defaults.llm_model), "voice.llm_model")
+    if raw_llm_model.strip() == LEGACY_RETIRED_GROQ_LLM_MODEL:
+        logger.info(
+            "Migrating retired Groq llm_model %r to %r.",
+            raw_llm_model,
+            defaults.llm_model,
+        )
+        raw_llm_model = defaults.llm_model
     return VoiceConfig(
         enabled=_require_bool(data.get("enabled", defaults.enabled), "voice.enabled"),
         wake_word_enabled=_require_bool(
@@ -229,7 +238,7 @@ def _parse_voice_config(raw: Any) -> VoiceConfig:
             data.get("llm_provider", defaults.llm_provider),
             "voice.llm_provider",
         ),
-        llm_model=_require_str(data.get("llm_model", defaults.llm_model), "voice.llm_model"),
+        llm_model=raw_llm_model,
         llm_base_url=_require_str(
             data.get("llm_base_url", defaults.llm_base_url),
             "voice.llm_base_url",
@@ -253,6 +262,38 @@ def _parse_voice_config(raw: Any) -> VoiceConfig:
         input_device=_require_str(
             data.get("input_device", defaults.input_device),
             "voice.input_device",
+        ),
+        assistant_name=_require_str(
+            data.get("assistant_name", defaults.assistant_name),
+            "voice.assistant_name",
+        ),
+        tts_voice=_require_str(
+            data.get("tts_voice", defaults.tts_voice),
+            "voice.tts_voice",
+        ),
+        wake_word_mode=_require_str(
+            data.get("wake_word_mode", defaults.wake_word_mode),
+            "voice.wake_word_mode",
+        ),
+        wake_word_threshold=_require_float(
+            data.get("wake_word_threshold", defaults.wake_word_threshold),
+            "voice.wake_word_threshold",
+        ),
+        mic_rms_threshold=_require_float(
+            data.get("mic_rms_threshold", defaults.mic_rms_threshold),
+            "voice.mic_rms_threshold",
+        ),
+        mic_gain=_require_float(
+            data.get("mic_gain", defaults.mic_gain),
+            "voice.mic_gain",
+        ),
+        spotify_client_id=_require_str(
+            data.get("spotify_client_id", defaults.spotify_client_id),
+            "voice.spotify_client_id",
+        ),
+        spotify_client_secret=_require_str(
+            data.get("spotify_client_secret", defaults.spotify_client_secret),
+            "voice.spotify_client_secret",
         ),
     )
 
@@ -310,6 +351,14 @@ def app_config_to_dict(config: AppConfig) -> dict[str, Any]:
             "groq_api_key": config.voice.groq_api_key,
             "groq_stt_model": config.voice.groq_stt_model,
             "input_device": config.voice.input_device,
+            "assistant_name": config.voice.assistant_name,
+            "tts_voice": config.voice.tts_voice,
+            "wake_word_mode": config.voice.wake_word_mode,
+            "wake_word_threshold": config.voice.wake_word_threshold,
+            "mic_rms_threshold": config.voice.mic_rms_threshold,
+            "mic_gain": config.voice.mic_gain,
+            "spotify_client_id": config.voice.spotify_client_id,
+            "spotify_client_secret": config.voice.spotify_client_secret,
         },
     }
 

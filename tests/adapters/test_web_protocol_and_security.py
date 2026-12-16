@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -621,9 +622,13 @@ def test_static_web_panel_served_cleanly_without_cdn_or_eager_mjpeg(tmp_path: Pa
     assert js_resp.status_code == 200
 
     html = html_resp.text
-    # Offline guarantee: zero external CDN links
+    js = js_resp.text
+    css = css_resp.text
+    # Offline guarantee: zero external CDN links, zero xmlns, zero inline style=
     assert "http://" not in html
     assert "https://" not in html
+    assert "xmlns" not in html
+    assert 'style="' not in html
     # Camera preview must NOT eagerly load /api/camera/stream in HTML
     assert 'src="/api/camera/stream"' not in html
     assert 'id="handCanvas"' in html
@@ -641,14 +646,51 @@ def test_static_web_panel_served_cleanly_without_cdn_or_eager_mjpeg(tmp_path: Pa
     assert 'id="voiceGroqApiKey"' in html
     assert 'id="voiceGroqKeyStatus"' in html
     assert 'id="voiceClearGroqKeyBtn"' in html
+    assert 'id="voiceSpotifyClientId"' in html
+    assert 'id="voiceSpotifyClientSecret"' in html
+    assert 'id="voiceSpotifyKeyStatus"' in html
+    assert 'id="voiceClearSpotifyKeyBtn"' in html
     assert 'id="refreshMicsBtn"' in html
     assert 'id="voiceWakeWordEnabled"' in html
     assert 'id="voiceWakeWord"' in html
+    assert 'id="voiceWakeWordMode"' in html
+    assert 'id="voiceTtsEnabled"' in html
+    assert 'id="voiceTtsVoice"' in html
+    assert 'id="voiceMicGain"' in html
+    assert 'id="voiceMicGainOut"' in html
+    assert 'id="voiceMicRms"' in html
+    assert 'id="voiceMicRmsOut"' in html
     assert 'id="voiceLlmProvider"' in html
     assert 'data-config-tab="voice"' in html
     assert 'id="uiTooltip"' in html
     assert 'data-tooltip-key="ducking_level"' in html
-    assert 'style="' not in html
+    assert ".voice-state-SPEAKING" in css
+
+    # 1:1 tooltip parity between index.html data-tooltip-key and app.js PARAM_TOOLTIPS
+    html_tooltip_keys = set(re.findall(r'data-tooltip-key="([^"]+)"', html))
+    tooltips_block_match = re.search(
+        r"const PARAM_TOOLTIPS = \{(.*?)\n  \};",
+        js,
+        flags=re.DOTALL,
+    )
+    assert tooltips_block_match is not None
+    js_tooltip_keys = set(
+        re.findall(
+            r"^\s{4}([a-zA-Z0-9_]+):\s*\{",
+            tooltips_block_match.group(1),
+            flags=re.MULTILINE,
+        )
+    )
+    assert html_tooltip_keys == js_tooltip_keys
+    assert {
+        "tts_enabled",
+        "tts_voice",
+        "wake_word_mode",
+        "mic_gain",
+        "mic_rms_threshold",
+        "spotify_client_id",
+        "spotify_client_secret",
+    }.issubset(html_tooltip_keys)
 
 
 # ---------------------------------------------------------------------------
@@ -1192,3 +1234,201 @@ def test_voice_devices_endpoint_and_config_masks_groq_api_key(
     assert reset_resp.status_code == 200
     assert reset_resp.json()["voice"]["groq_api_key"] == ""
     assert reset_resp.json()["voice"]["groq_api_key_set"] is False
+
+
+def test_config_and_ws_snapshot_mask_spotify_client_secret(tmp_path: Path) -> None:
+    app, repo, *_ = _build_test_stack(tmp_path)
+    client = TestClient(app)
+
+    client_id = "spotify_pub_client_id_123"
+    client_secret = "spotify_super_secret_xyz_999"
+
+    # 1. PUT /api/config saves credentials to disk, exposes client_id & boolean, masks secret
+    put_resp = client.put(
+        "/api/config",
+        json={
+            "voice": {
+                "spotify_client_id": client_id,
+                "spotify_client_secret": client_secret,
+            }
+        },
+    )
+    assert put_resp.status_code == 200
+    put_voice = put_resp.json()["voice"]
+    assert put_voice["spotify_client_id"] == client_id
+    assert put_voice["spotify_client_secret"] == ""
+    assert put_voice["spotify_credentials_set"] is True
+    assert client_secret not in put_resp.text
+
+    persisted = repo.load()
+    assert persisted.voice.spotify_client_id == client_id
+    assert persisted.voice.spotify_client_secret == client_secret
+
+    # 2. GET /api/config masks secret
+    get_resp = client.get("/api/config")
+    assert get_resp.status_code == 200
+    get_voice = get_resp.json()["voice"]
+    assert get_voice["spotify_client_id"] == client_id
+    assert get_voice["spotify_client_secret"] == ""
+    assert get_voice["spotify_credentials_set"] is True
+    assert client_secret not in get_resp.text
+
+    # 3. WS state/snapshot (handshake AND TelemetryHub broadcast serializer) masks secret
+    from gesture_media_panel.application.telemetry_hub import _serialize_app_config
+
+    hub_serialized = _serialize_app_config(repo.load())
+    assert hub_serialized["voice"]["spotify_client_id"] == client_id
+    assert hub_serialized["voice"]["spotify_client_secret"] == ""
+    assert hub_serialized["voice"]["spotify_credentials_set"] is True
+
+    with client.websocket_connect(
+        "/ws/v1",
+        headers={"Origin": "http://127.0.0.1:8765"},
+    ) as ws:
+        ws.send_json(
+            {
+                "v": "1.0",
+                "type": "client/hello",
+                "ts": 1000,
+                "source": "panel",
+                "payload": {"role": "panel", "subscribe": ["state/snapshot"]},
+            }
+        )
+        _ack = ws.receive_json()
+        snapshot = ws.receive_json()
+        assert snapshot["type"] == "state/snapshot"
+        snap_voice = snapshot["payload"]["config"]["voice"]
+        assert snap_voice["spotify_client_id"] == client_id
+        assert snap_voice["spotify_client_secret"] == ""
+        assert snap_voice["spotify_credentials_set"] is True
+
+    # 4. Subsequent PUT omitting spotify_client_secret preserves stored secret
+    keep_resp = client.put("/api/config", json={"voice": {"language": "en"}})
+    assert keep_resp.status_code == 200
+    assert keep_resp.json()["voice"]["spotify_client_secret"] == ""
+    assert keep_resp.json()["voice"]["spotify_credentials_set"] is True
+    assert repo.load().voice.spotify_client_secret == client_secret
+
+    # 5. Explicit empty secret clears credentials_set
+    clear_resp = client.put(
+        "/api/config",
+        json={"voice": {"spotify_client_id": "", "spotify_client_secret": ""}},
+    )
+    assert clear_resp.status_code == 200
+    assert clear_resp.json()["voice"]["spotify_client_id"] == ""
+    assert clear_resp.json()["voice"]["spotify_client_secret"] == ""
+    assert clear_resp.json()["voice"]["spotify_credentials_set"] is False
+    assert repo.load().voice.spotify_client_secret == ""
+
+
+def test_unified_mode_endpoints_all_four_modes_and_origin_guard(tmp_path: Path) -> None:
+    voice = FakeVoiceOrchestrator()
+    app, repo, _, vision, *_ = _build_test_stack(tmp_path, voice_orchestrator=voice)
+    client = TestClient(app)
+    valid_headers = {"Origin": "http://127.0.0.1:8765"}
+
+    # Initial state: camera active, voice disabled -> "gestures"
+    initial_mode = client.get("/api/mode")
+    assert initial_mode.status_code == 200
+    assert initial_mode.json() == {
+        "mode": "gestures",
+        "camera_paused": False,
+        "voice_enabled": False,
+    }
+    assert client.get("/api/status").json()["mode"] == "gestures"
+
+    # Switch to all 4 unified modes
+    cases = [
+        ("voice", True, True),
+        ("both", False, True),
+        ("paused", True, False),
+        ("gestures", False, False),
+    ]
+    for target_mode, expected_cam_paused, expected_voice_enabled in cases:
+        resp = client.post("/api/mode", json={"mode": target_mode}, headers=valid_headers)
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "mode": target_mode,
+            "camera_paused": expected_cam_paused,
+            "voice_enabled": expected_voice_enabled,
+        }
+        assert vision.camera_enabled is (not expected_cam_paused)
+        assert repo.load().voice.enabled is expected_voice_enabled
+        assert client.get("/api/mode").json()["mode"] == target_mode
+        assert client.get("/api/status").json()["mode"] == target_mode
+
+    # Invalid mode -> 422
+    assert (
+        client.post("/api/mode", json={"mode": "turbo"}, headers=valid_headers).status_code == 422
+    )
+    assert client.post("/api/mode", json={}, headers=valid_headers).status_code == 422
+
+    # Bad Origin -> 403
+    for bad_origin in ("https://evil.example", "http://localhost:3000", "null"):
+        resp_bad = client.post(
+            "/api/mode",
+            json={"mode": "both"},
+            headers={"Origin": bad_origin},
+        )
+        assert resp_bad.status_code == 403
+
+
+def test_audio_volume_endpoint_sets_level_mute_target_and_guards_origin(tmp_path: Path) -> None:
+    app, _, _, _, audio, _ = _build_test_stack(tmp_path)
+    client = TestClient(app)
+    valid_headers = {"Origin": "http://127.0.0.1:8765"}
+
+    # Set master volume to 65%
+    resp_vol = client.post(
+        "/api/audio/volume",
+        json={"level_percent": 65},
+        headers=valid_headers,
+    )
+    assert resp_vol.status_code == 200
+    assert resp_vol.json()["volume"] == pytest.approx(0.65)
+    assert audio.get_state().volume == pytest.approx(0.65)
+
+    # Set explicit target app volume & mute
+    resp_app = client.post(
+        "/api/audio/volume",
+        json={"level_percent": 30, "target_app": "spotify.exe", "muted": True},
+        headers=valid_headers,
+    )
+    assert resp_app.status_code == 200
+    body = resp_app.json()
+    assert body["volume"] == pytest.approx(0.30)
+    assert body["muted"] is True
+    assert body["effective_target"] == "spotify.exe"
+
+    # Unmute only (without changing volume)
+    resp_unmute = client.post(
+        "/api/audio/volume",
+        json={"muted": False},
+        headers=valid_headers,
+    )
+    assert resp_unmute.status_code == 200
+    assert resp_unmute.json()["muted"] is False
+    assert resp_unmute.json()["volume"] == pytest.approx(0.30)
+
+    # Invalid payloads -> 422
+    for bad in (
+        {},
+        {"level_percent": -5},
+        {"level_percent": 105},
+        {"level_percent": True},
+        {"muted": "yes"},
+        {"level_percent": 50, "target_app": "   "},
+    ):
+        assert (
+            client.post("/api/audio/volume", json=bad, headers=valid_headers).status_code == 422
+        )
+
+    # Bad Origin -> 403
+    assert (
+        client.post(
+            "/api/audio/volume",
+            json={"level_percent": 50},
+            headers={"Origin": "https://evil.example"},
+        ).status_code
+        == 403
+    )

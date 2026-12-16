@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
+import difflib
+import json
 import logging
 import os
 import re
@@ -11,11 +14,14 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 import unicodedata
 import urllib.parse
+import urllib.request
 import webbrowser
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -23,9 +29,11 @@ from gesture_media_panel.adapters.voice.chime import play_timer_chime
 from gesture_media_panel.adapters.windows.win32_sendinput import (
     INPUT,
     INPUT_KEYBOARD,
+    INPUT_MOUSE,
     KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP,
+    MOUSEINPUT,
     VK_LEFT,
     VK_RIGHT,
     SendInputCallable,
@@ -36,9 +44,31 @@ from gesture_media_panel.ports.os_control import OSActionResult
 logger = logging.getLogger(__name__)
 
 KEYEVENTF_UNICODE: int = 0x0004
+MOUSEEVENTF_WHEEL: int = 0x0800
+WHEEL_DELTA: int = 120
+CF_UNICODETEXT: int = 13
 
-VK_LWIN: int = 0x5B
+VK_BACK: int = 0x08
+VK_TAB: int = 0x09
+VK_RETURN: int = 0x0D
+VK_SHIFT: int = 0x10
+VK_CONTROL: int = 0x11
+VK_MENU: int = 0x12
+VK_ESCAPE: int = 0x1B
+VK_SPACE: int = 0x20
+VK_PRIOR: int = 0x21
+VK_NEXT: int = 0x22
+VK_END: int = 0x23
+VK_HOME: int = 0x24
+VK_UP: int = 0x26
+VK_DOWN: int = 0x28
+VK_SNAPSHOT: int = 0x2C
+VK_INSERT: int = 0x2D
+VK_DELETE: int = 0x2E
 VK_D: int = 0x44
+VK_LWIN: int = 0x5B
+VK_OEM_PLUS: int = 0xBB
+VK_OEM_MINUS: int = 0xBD
 
 WM_CLOSE: int = 0x0010
 SW_MAXIMIZE: int = 3
@@ -48,23 +78,38 @@ SW_RESTORE: int = 9
 CREATE_NO_WINDOW: int = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
 
 MAX_DICTATE_CHARS: int = 500
+MAX_CLIPBOARD_CHARS: int = 240
+MIN_SCROLL_AMOUNT: int = 1
+MAX_SCROLL_AMOUNT: int = 15
 MIN_TIMER_SECONDS: int = 1
 MAX_TIMER_SECONDS: int = 86_400
 WMI_TIMEOUT_SECONDS: float = 4.0
+START_APPS_TIMEOUT_SECONDS: float = 5.0
+FUZZY_APP_MATCH_THRESHOLD: float = 0.72
 
-SUPPORTED_TOOLS: frozenset[str] = frozenset(
+SUPPORTED_OS_TOOLS: frozenset[str] = frozenset(
     {
         "open_app",
         "close_app",
         "web_search",
+        "play_media",
         "window_action",
         "focus_window",
         "set_brightness",
         "dictate_text",
         "set_timer",
         "system_power",
+        "press_hotkey",
+        "open_url",
+        "open_folder",
+        "take_screenshot",
+        "system_info",
+        "clipboard_read",
+        "scroll_page",
+        "run_macro",
     }
 )
+SUPPORTED_TOOLS: frozenset[str] = SUPPORTED_OS_TOOLS
 
 PROTECTED_PROCESSES: frozenset[str] = frozenset(
     {
@@ -76,18 +121,144 @@ PROTECTED_PROCESSES: frozenset[str] = frozenset(
         "dwm.exe",
         "system",
         "wininit.exe",
+        "shellexperiencehost.exe",
+        "searchhost.exe",
+        "applicationframehost.exe",
+        "textinputhost.exe",
+        "startmenuexperiencehost.exe",
     }
 )
+_PROTECTED_PROCESS_NAMES: frozenset[str] = PROTECTED_PROCESSES
 _PROTECTED_STEMS: frozenset[str] = frozenset(
     name[:-4] if name.endswith(".exe") else name for name in PROTECTED_PROCESSES
 )
+_BULK_CLOSE_TARGET_RE = re.compile(
+    r"^(?:all|todo|todas|todos|"
+    r"(?:todas|todos|all)\s+(?:(?:las|los)\s+)?"
+    r"(?:ventanas|programas|aplicaciones|apps|windows)"
+    r"(?:\s+(?:(?:del|de\s+la|de)\s+)?(?:pc|computador|computadora|equipo|sistema))?)$"
+)
+_SELF_WINDOW_TITLE_MARKERS: tuple[str, ...] = ("numbana", "gesture media panel")
 
 ALLOWED_POWER_ACTIONS: frozenset[str] = frozenset({"lock", "sleep", "shutdown", "restart"})
 ALLOWED_WINDOW_ACTIONS: frozenset[str] = frozenset(
     {"focus", "minimize", "maximize", "minimize_all", "snap_left", "snap_right"}
 )
+ALLOWED_SYSTEM_INFO_KINDS: frozenset[str] = frozenset(
+    {"time", "date", "battery", "resources", "windows"}
+)
+ALLOWED_SCROLL_DIRECTIONS: frozenset[str] = frozenset({"up", "down", "top", "bottom"})
 
-# Direct system aliases that launch known OS tools or URIs directly.
+# Strictly curated subdirectories under Path.home() allowed for open_folder.
+ALLOWED_USER_FOLDERS: dict[str, str] = {
+    "downloads": "Downloads",
+    "descargas": "Downloads",
+    "documents": "Documents",
+    "documentos": "Documents",
+    "desktop": "Desktop",
+    "escritorio": "Desktop",
+    "pictures": "Pictures",
+    "imagenes": "Pictures",
+    "fotos": "Pictures",
+    "music": "Music",
+    "musica": "Music",
+    "videos": "Videos",
+}
+
+_MODIFIER_KEY_MAP: dict[str, tuple[str, int]] = {
+    "ctrl": ("ctrl", VK_CONTROL),
+    "control": ("ctrl", VK_CONTROL),
+    "lctrl": ("ctrl", VK_CONTROL),
+    "alt": ("alt", VK_MENU),
+    "menu": ("alt", VK_MENU),
+    "lalt": ("alt", VK_MENU),
+    "shift": ("shift", VK_SHIFT),
+    "lshift": ("shift", VK_SHIFT),
+    "win": ("win", VK_LWIN),
+    "lwin": ("win", VK_LWIN),
+    "windows": ("win", VK_LWIN),
+    "meta": ("win", VK_LWIN),
+    "super": ("win", VK_LWIN),
+}
+
+_SPECIAL_KEY_MAP: dict[str, tuple[str, int, bool]] = {
+    "enter": ("enter", VK_RETURN, False),
+    "return": ("enter", VK_RETURN, False),
+    "escape": ("escape", VK_ESCAPE, False),
+    "esc": ("escape", VK_ESCAPE, False),
+    "tab": ("tab", VK_TAB, False),
+    "space": ("space", VK_SPACE, False),
+    "spacebar": ("space", VK_SPACE, False),
+    "backspace": ("backspace", VK_BACK, False),
+    "back": ("backspace", VK_BACK, False),
+    "delete": ("delete", VK_DELETE, True),
+    "del": ("delete", VK_DELETE, True),
+    "insert": ("insert", VK_INSERT, True),
+    "ins": ("insert", VK_INSERT, True),
+    "home": ("home", VK_HOME, True),
+    "end": ("end", VK_END, True),
+    "pageup": ("pageup", VK_PRIOR, True),
+    "pgup": ("pageup", VK_PRIOR, True),
+    "pagedown": ("pagedown", VK_NEXT, True),
+    "pgdn": ("pagedown", VK_NEXT, True),
+    "left": ("left", VK_LEFT, True),
+    "up": ("up", VK_UP, True),
+    "right": ("right", VK_RIGHT, True),
+    "down": ("down", VK_DOWN, True),
+    "printscreen": ("printscreen", VK_SNAPSHOT, True),
+    "prtsc": ("printscreen", VK_SNAPSHOT, True),
+    "snapshot": ("printscreen", VK_SNAPSHOT, True),
+    "plus": ("plus", VK_OEM_PLUS, False),
+    "minus": ("minus", VK_OEM_MINUS, False),
+}
+
+for _fn_num in range(1, 25):
+    _SPECIAL_KEY_MAP[f"f{_fn_num}"] = (f"f{_fn_num}", 0x6F + _fn_num, False)
+
+_SPANISH_DAYS: tuple[str, ...] = (
+    "lunes",
+    "martes",
+    "miércoles",
+    "jueves",
+    "viernes",
+    "sábado",
+    "domingo",
+)
+_SPANISH_MONTHS: tuple[str, ...] = (
+    "enero",
+    "febrero",
+    "marzo",
+    "abril",
+    "mayo",
+    "junio",
+    "julio",
+    "agosto",
+    "septiembre",
+    "octubre",
+    "noviembre",
+    "diciembre",
+)
+
+MacroStep = tuple[str, Mapping[str, Any]]
+_DISALLOWED_MACRO_TOOLS: frozenset[str] = frozenset({"run_macro", "system_power"})
+
+BUILTIN_MACROS: dict[str, tuple[MacroStep, ...]] = {
+    "modo_estudio": (
+        ("open_app", {"app_name": "vs code"}),
+        ("set_brightness", {"level_percent": 70}),
+        ("web_search", {"query": "lofi hip hop study", "engine": "youtube"}),
+    ),
+    "modo_gaming": (
+        ("set_brightness", {"level_percent": 100}),
+        ("open_app", {"app_name": "discord"}),
+    ),
+    "modo_descanso": (
+        ("window_action", {"action": "minimize_all"}),
+        ("set_brightness", {"level_percent": 40}),
+    ),
+}
+
+# Direct system aliases that launch known built-in OS tools or URIs directly.
 DIRECT_APP_ALIASES: dict[str, str] = {
     "calculadora": "calc.exe",
     "calc": "calc.exe",
@@ -103,9 +274,6 @@ DIRECT_APP_ALIASES: dict[str, str] = {
     "powershell": "powershell.exe",
     "cmd": "cmd.exe",
     "consola": "cmd.exe",
-    "vs code": "code",
-    "vscode": "code",
-    "visual studio code": "code",
     "paint": "mspaint.exe",
     "mspaint": "mspaint.exe",
     "configuracion": "ms-settings:",
@@ -113,10 +281,10 @@ DIRECT_APP_ALIASES: dict[str, str] = {
     "ajustes": "ms-settings:",
 }
 
-# Popular apps: prefer Start Menu .lnk shortcut when indexed, else fall back to target.
+# Popular apps: fallback targets when not matched in Start Menu / Desktop / StartApps.
 POPULAR_APP_ALIASES: dict[str, tuple[str, str]] = {
     "spotify": ("spotify", "spotify.exe"),
-    "opera": ("opera", "opera.exe"),
+    "opera": ("opera gx", "opera.exe"),
     "opera gx": ("opera gx", "opera.exe"),
     "chrome": ("google chrome", "chrome.exe"),
     "google chrome": ("google chrome", "chrome.exe"),
@@ -127,11 +295,415 @@ POPULAR_APP_ALIASES: dict[str, tuple[str, str]] = {
     "vlc media player": ("vlc", "vlc.exe"),
     "steam": ("steam", "steam.exe"),
     "whatsapp": ("whatsapp", "whatsapp:"),
+    "vs code": ("visual studio code", "code"),
+    "vscode": ("visual studio code", "code"),
+    "visual studio code": ("visual studio code", "code"),
 }
+
+# Common spoken nicknames and STT variants expanded before matching installed apps.
+SPOKEN_APP_NICKNAMES: dict[str, str] = {
+    "lol": "league of legends",
+    "el lol": "league of legends",
+    "lig of leyends": "league of legends",
+    "lig of legends": "league of legends",
+    "league of leyends": "league of legends",
+    "spotifi": "spotify",
+    "espotify": "spotify",
+    "espotifi": "spotify",
+    "spoty": "spotify",
+    "estim": "steam",
+    "estin": "steam",
+    "discor": "discord",
+    "discort": "discord",
+    "vs code": "visual studio code",
+    "vscode": "visual studio code",
+    "fl": "fl studio",
+    "opera": "opera gx",
+    "chrome": "google chrome",
+    "edge": "microsoft edge",
+}
+
+_IGNORED_APP_WORD_RE = re.compile(r"\b(?:support center|readme|help|ayuda)\b")
+_IGNORED_APP_SUBSTRINGS: tuple[str, ...] = ("uninstall", "desinstalar")
 
 _SAFE_EXE_TOKEN_RE = re.compile(r"^[a-z0-9._-]+$")
 _URI_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*:$")
 _NON_ALNUM_SPACE_RE = re.compile(r"[^a-z0-9]+")
+_YOUTUBE_VIDEO_ID_RE = re.compile(r'"videoId":"([A-Za-z0-9_-]{11})"')
+SPOTIFY_TOKEN_URL: str = "https://accounts.spotify.com/api/token"
+SPOTIFY_SEARCH_URL: str = "https://api.spotify.com/v1/search"
+MEDIA_HTTP_TIMEOUT_SECONDS: float = 5.0
+
+SPOTIFY_SEARCH_LIMIT: int = 10
+SPOTIFY_MIN_TOKEN_SIMILARITY: float = 0.60
+SPOTIFY_MIN_TRACK_MEAN_SCORE: float = 0.65
+SPOTIFY_MIN_TRACK_MATCHED_FRAC: float = 0.66
+SPOTIFY_MIN_SPLIT_PART_SCORE: float = 0.55
+SPOTIFY_MIN_ARTIST_SCORE: float = 0.78
+SPOTIFY_STRONG_MATCH_SCORE: float = 0.84
+SPOTIFY_STRONG_MIN_TOKEN: float = 0.65
+SPOTIFY_MAX_EXTRA_SEARCHES: int = 3
+
+_SPOTIFY_FILLER_PREFIX_RE = re.compile(
+    r"^(?:(?:la\s+)?canci[oó]n(?:\s+de)?|(?:el\s+)?tema(?:\s+de)?|"
+    r"(?:el\s+)?video(?:\s+de)?|(?:la\s+)?pista(?:\s+de)?|"
+    r"(?:la\s+)?rola(?:\s+de)?|m[uú]sica(?:\s+de)?|"
+    r"(?:the\s+)?song(?:\s+by)?|(?:the\s+)?track(?:\s+by)?)\s+",
+    re.IGNORECASE,
+)
+_SPOTIFY_CONNECTOR_SPLIT_RE = re.compile(
+    r"^(?P<song>.+)\s+(?:de|del|por|by)\s+(?P<artist>.+?)$",
+    re.IGNORECASE,
+)
+_SPOTIFY_EDGE_PUNCT_RE = re.compile(r"^[\s.,;:!?\"'()\[\]–—-]+|[\s.,;:!?\"'()\[\]–—-]+$")
+_SPOTIFY_INNER_PUNCT_RE = re.compile(r"[,;:!?]+")
+_SPOTIFY_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "de",
+        "del",
+        "por",
+        "by",
+        "la",
+        "el",
+        "los",
+        "las",
+        "the",
+        "a",
+        "an",
+        "of",
+        "y",
+        "and",
+        "en",
+        "in",
+    }
+)
+_SPOTIFY_VARIANT_MARKERS: frozenset[str] = frozenset(
+    {"live", "karaoke", "tribute", "cover", "instrumental", "remix", "vivo"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedSpotifyQuery:
+    """Cleaned and tokenized representation of a user's Spotify media request."""
+
+    raw_query: str
+    clean_query: str
+    search_query: str
+    song_part: str
+    artist_part: str
+    content_tokens: tuple[str, ...]
+    song_tokens: tuple[str, ...]
+    artist_tokens: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _SpotifyCandidate:
+    """Candidate track or artist returned by the Spotify Search API."""
+
+    kind: str  # "track" or "artist"
+    uri: str
+    name: str
+    artists: tuple[str, ...]
+    spotify_index: int
+
+    @property
+    def primary_artist(self) -> str:
+        return self.artists[0] if self.artists else ""
+
+
+def _spotify_content_tokens(text: str) -> tuple[str, ...]:
+    norm = normalize_app_name(text)
+    if not norm:
+        return ()
+    raw_tokens = tuple(norm.split())
+    filtered = tuple(tok for tok in raw_tokens if tok not in _SPOTIFY_STOPWORDS)
+    return filtered or raw_tokens
+
+
+def _parse_spotify_query(raw_query: str) -> _ParsedSpotifyQuery:
+    cleaned = _SPOTIFY_EDGE_PUNCT_RE.sub("", str(raw_query or "").strip())
+    cleaned = _SPOTIFY_INNER_PUNCT_RE.sub(" ", cleaned)
+    cleaned = " ".join(cleaned.split())
+
+    while True:
+        stripped = _SPOTIFY_FILLER_PREFIX_RE.sub("", cleaned).strip()
+        if not stripped or stripped == cleaned:
+            break
+        cleaned = stripped
+
+    song_part = ""
+    artist_part = ""
+    search_query = cleaned
+
+    split_match = _SPOTIFY_CONNECTOR_SPLIT_RE.match(cleaned)
+    if split_match is not None:
+        cand_song = _SPOTIFY_EDGE_PUNCT_RE.sub("", split_match.group("song").strip())
+        cand_artist = _SPOTIFY_EDGE_PUNCT_RE.sub("", split_match.group("artist").strip())
+        if cand_song and cand_artist:
+            song_part = cand_song
+            artist_part = cand_artist
+            search_query = f"{song_part} {artist_part}"
+
+    content_tokens = _spotify_content_tokens(search_query)
+    song_tokens = _spotify_content_tokens(song_part) if song_part else ()
+    artist_tokens = _spotify_content_tokens(artist_part) if artist_part else ()
+
+    return _ParsedSpotifyQuery(
+        raw_query=str(raw_query or "").strip(),
+        clean_query=cleaned or str(raw_query or "").strip(),
+        search_query=search_query or str(raw_query or "").strip(),
+        song_part=song_part,
+        artist_part=artist_part,
+        content_tokens=content_tokens,
+        song_tokens=song_tokens,
+        artist_tokens=artist_tokens,
+    )
+
+
+def _token_similarity(left: str, right: str) -> float:
+    if not left or not right:
+        return 0.0
+    if left == right:
+        return 1.0
+    return difflib.SequenceMatcher(None, left, right).ratio()
+
+
+def _best_tokens_alignment(
+    query_tokens: Sequence[str],
+    candidate_tokens: Sequence[str],
+    *,
+    compact_candidates: Sequence[str] = (),
+) -> list[float]:
+    if not query_tokens:
+        return []
+    if not candidate_tokens and not compact_candidates:
+        return [0.0] * len(query_tokens)
+
+    cand_list = list(candidate_tokens)
+    cand_pairs = [
+        f"{cand_list[i]}{cand_list[i + 1]}" for i in range(len(cand_list) - 1)
+    ]
+    single_targets = cand_list + cand_pairs
+    compound_targets = list(cand_list) + [c for c in compact_candidates if c]
+
+    scores: list[float] = []
+    for qt in query_tokens:
+        best = max((_token_similarity(qt, ct) for ct in single_targets), default=0.0)
+        scores.append(best)
+
+    # Allow adjacent query tokens (e.g. "dead" + "crush") to align with a compound
+    # candidate token ("deathcrush"), only when the joined pair genuinely improves
+    # substantially over matching either individual token alone.
+    for idx in range(len(query_tokens) - 1):
+        pair = f"{query_tokens[idx]}{query_tokens[idx + 1]}"
+        for ct in compound_targets:
+            pair_sim = _token_similarity(pair, ct)
+            if pair_sim < 0.72:
+                continue
+            indiv_max = max(
+                _token_similarity(query_tokens[idx], ct),
+                _token_similarity(query_tokens[idx + 1], ct),
+            )
+            if pair_sim > indiv_max + 0.08:
+                if pair_sim > scores[idx]:
+                    scores[idx] = pair_sim
+                if pair_sim > scores[idx + 1]:
+                    scores[idx + 1] = pair_sim
+
+    return scores
+
+
+def _score_spotify_candidate(
+    parsed: _ParsedSpotifyQuery,
+    candidate: _SpotifyCandidate,
+) -> tuple[float, float, float] | None:
+    """Score a Spotify candidate against the parsed query; return None if irrelevant."""
+    q_tokens = parsed.content_tokens
+    if not q_tokens:
+        return None
+
+    order_penalty = 0.002 * min(max(candidate.spotify_index, 0), 10)
+
+    if candidate.kind == "artist":
+        if parsed.song_tokens and parsed.artist_tokens:
+            return None
+        artist_norm = normalize_app_name(candidate.name)
+        if not artist_norm:
+            return None
+        artist_tokens = tuple(artist_norm.split())
+        compact_artist = "".join(artist_tokens)
+        tok_scores = _best_tokens_alignment(
+            q_tokens,
+            artist_tokens,
+            compact_candidates=(compact_artist,),
+        )
+        mean_score = sum(tok_scores) / len(tok_scores)
+        min_score = min(tok_scores)
+        matched_frac = sum(1 for s in tok_scores if s >= 0.70) / len(tok_scores)
+        full_ratio = max(
+            _token_similarity(" ".join(q_tokens), artist_norm),
+            _token_similarity("".join(q_tokens), compact_artist),
+        )
+        if (
+            mean_score < SPOTIFY_MIN_ARTIST_SCORE
+            or matched_frac < 1.0
+            or full_ratio < SPOTIFY_MIN_ARTIST_SCORE
+        ):
+            return None
+        rank_score = 0.50 * mean_score + 0.50 * full_ratio - order_penalty
+        return (rank_score, min_score, matched_frac)
+
+    # Track candidate
+    title_norm = normalize_app_name(candidate.name)
+    title_tokens = tuple(title_norm.split()) if title_norm else ()
+    title_content_tokens = _spotify_content_tokens(candidate.name)
+    compact_title = "".join(title_tokens)
+
+    artist_norms = [normalize_app_name(a) for a in candidate.artists if a]
+    artist_tokens = tuple(" ".join(a for a in artist_norms if a).split())
+    compact_artists = tuple("".join(a.split()) for a in artist_norms if a)
+
+    all_cand_tokens = title_tokens + artist_tokens
+    if not all_cand_tokens:
+        return None
+
+    tok_scores = _best_tokens_alignment(
+        q_tokens,
+        all_cand_tokens,
+        compact_candidates=(compact_title, *compact_artists),
+    )
+    mean_score = sum(tok_scores) / len(tok_scores)
+    min_score = min(tok_scores)
+    matched_frac = sum(
+        1 for s in tok_scores if s >= SPOTIFY_MIN_TOKEN_SIMILARITY
+    ) / len(tok_scores)
+
+    if (
+        mean_score < SPOTIFY_MIN_TRACK_MEAN_SCORE
+        or matched_frac < SPOTIFY_MIN_TRACK_MATCHED_FRAC
+    ):
+        return None
+
+    title_scores = _best_tokens_alignment(
+        q_tokens,
+        title_tokens,
+        compact_candidates=(compact_title,),
+    )
+    artist_scores = _best_tokens_alignment(
+        q_tokens,
+        artist_tokens,
+        compact_candidates=compact_artists,
+    )
+
+    if parsed.song_tokens and parsed.artist_tokens:
+        title_mean_all = sum(title_scores) / len(title_scores)
+        all_in_title = title_mean_all >= 0.75 and min(title_scores) >= 0.55
+
+        song_part_scores = _best_tokens_alignment(
+            parsed.song_tokens,
+            title_tokens,
+            compact_candidates=(compact_title,),
+        )
+        artist_part_scores = _best_tokens_alignment(
+            parsed.artist_tokens,
+            artist_tokens,
+            compact_candidates=compact_artists,
+        )
+        song_part_mean = sum(song_part_scores) / len(song_part_scores)
+        artist_part_mean = sum(artist_part_scores) / len(artist_part_scores)
+
+        if not all_in_title and (
+            song_part_mean < SPOTIFY_MIN_SPLIT_PART_SCORE
+            or artist_part_mean < SPOTIFY_MIN_SPLIT_PART_SCORE
+        ):
+            return None
+
+        if song_part_mean >= 0.65 and artist_part_mean >= 0.65:
+            split_bonus = 1.0
+        elif all_in_title:
+            split_bonus = 0.7
+        else:
+            split_bonus = 0.0
+    else:
+        title_has_match = bool(title_scores and max(title_scores) >= SPOTIFY_MIN_TOKEN_SIMILARITY)
+        all_in_artist = bool(artist_scores and min(artist_scores) >= 0.75)
+        if not title_has_match and not all_in_artist:
+            return None
+        split_bonus = (
+            1.0
+            if (title_has_match and artist_scores and max(artist_scores) >= 0.65)
+            else 0.0
+        )
+
+    matched_title_count = sum(
+        1
+        for tt in title_content_tokens
+        if max(
+            (_token_similarity(tt, qt) for qt in q_tokens),
+            default=0.0,
+        )
+        >= SPOTIFY_MIN_TOKEN_SIMILARITY
+        or any(
+            _token_similarity(f"{q_tokens[i]}{q_tokens[i + 1]}", tt) >= 0.72
+            for i in range(len(q_tokens) - 1)
+        )
+    )
+    title_coverage = matched_title_count / max(len(title_content_tokens), 1)
+
+    q_token_set = set(q_tokens)
+    has_unrequested_variant = any(
+        tok in _SPOTIFY_VARIANT_MARKERS and tok not in q_token_set for tok in title_tokens
+    )
+    variant_penalty = 0.04 if has_unrequested_variant else 0.0
+
+    rank_score = (
+        0.65 * mean_score
+        + 0.15 * min_score
+        + 0.12 * title_coverage
+        + 0.08 * split_bonus
+        - variant_penalty
+        - order_penalty
+    )
+    return (rank_score, min_score, matched_frac)
+
+
+def _is_strong_spotify_match(score_tuple: tuple[float, float, float]) -> bool:
+    rank_score, min_score, matched_frac = score_tuple
+    return (
+        rank_score >= SPOTIFY_STRONG_MATCH_SCORE
+        and min_score >= SPOTIFY_STRONG_MIN_TOKEN
+        and matched_frac >= 1.0
+    )
+
+
+def _build_spotify_fallback_queries(parsed: _ParsedSpotifyQuery) -> list[str]:
+    """Build bounded Pass-2 subqueries when Pass 1 misses (e.g. misheard band name)."""
+    seen: set[str] = {parsed.search_query.casefold()}
+    subqueries: list[str] = []
+
+    def _add(candidate_q: str) -> None:
+        cleaned = " ".join(candidate_q.split()).strip()
+        if not cleaned:
+            return
+        key = cleaned.casefold()
+        if key in seen:
+            return
+        seen.add(key)
+        subqueries.append(cleaned)
+
+    if parsed.song_part:
+        _add(parsed.song_part)
+    if parsed.artist_part:
+        _add(parsed.artist_part)
+
+    tokens = parsed.content_tokens
+    if len(tokens) >= 2:
+        _add(" ".join(tokens[1:]))
+        _add(" ".join(tokens[:-1]))
+    if len(tokens) >= 4:
+        _add(" ".join(tokens[1:-1]))
+
+    return subqueries[:SPOTIFY_MAX_EXTRA_SEARCHES]
 
 
 def normalize_app_name(text: str) -> str:
@@ -142,6 +714,12 @@ def normalize_app_name(text: str) -> str:
     return " ".join(cleaned.split())
 
 
+def _is_bulk_close_target(app_name: str) -> bool:
+    """Return True when ``app_name`` requests closing all open user windows/programs."""
+    norm = normalize_app_name(app_name)
+    return bool(norm and _BULK_CLOSE_TARGET_RE.match(norm))
+
+
 def build_hotkey_chord_inputs(
     modifier_vk: int,
     key_vk: int,
@@ -149,22 +727,57 @@ def build_hotkey_chord_inputs(
     key_extended: bool = False,
 ) -> ctypes.Array[INPUT]:
     """Build an atomic 4-element x64 40-byte INPUT array for modifier+key press/release."""
+    return build_multi_hotkey_inputs((modifier_vk,), key_vk, key_extended=key_extended)
+
+
+def build_multi_hotkey_inputs(
+    modifier_vks: Sequence[int],
+    key_vk: int,
+    *,
+    key_extended: bool = False,
+) -> ctypes.Array[INPUT]:
+    """Build an atomic x64 40-byte INPUT array: modifiers down -> key down/up -> modifiers up."""
     key_down_flags = KEYEVENTF_EXTENDEDKEY if key_extended else 0
     key_up_flags = key_down_flags | KEYEVENTF_KEYUP
 
-    inputs = (INPUT * 4)()
-    inputs[0].type = INPUT_KEYBOARD
-    inputs[0].ki = KEYBDINPUT(wVk=modifier_vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+    total = 2 * len(modifier_vks) + 2
+    inputs = (INPUT * total)()
+    idx = 0
 
-    inputs[1].type = INPUT_KEYBOARD
-    inputs[1].ki = KEYBDINPUT(wVk=key_vk, wScan=0, dwFlags=key_down_flags, time=0, dwExtraInfo=0)
+    for mod_vk in modifier_vks:
+        inputs[idx].type = INPUT_KEYBOARD
+        inputs[idx].ki = KEYBDINPUT(wVk=mod_vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+        idx += 1
 
-    inputs[2].type = INPUT_KEYBOARD
-    inputs[2].ki = KEYBDINPUT(wVk=key_vk, wScan=0, dwFlags=key_up_flags, time=0, dwExtraInfo=0)
+    inputs[idx].type = INPUT_KEYBOARD
+    inputs[idx].ki = KEYBDINPUT(wVk=key_vk, wScan=0, dwFlags=key_down_flags, time=0, dwExtraInfo=0)
+    idx += 1
 
-    inputs[3].type = INPUT_KEYBOARD
-    inputs[3].ki = KEYBDINPUT(
-        wVk=modifier_vk, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0
+    inputs[idx].type = INPUT_KEYBOARD
+    inputs[idx].ki = KEYBDINPUT(wVk=key_vk, wScan=0, dwFlags=key_up_flags, time=0, dwExtraInfo=0)
+    idx += 1
+
+    for mod_vk in reversed(modifier_vks):
+        inputs[idx].type = INPUT_KEYBOARD
+        inputs[idx].ki = KEYBDINPUT(
+            wVk=mod_vk, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0
+        )
+        idx += 1
+
+    return inputs
+
+
+def build_mouse_wheel_inputs(wheel_delta: int) -> ctypes.Array[INPUT]:
+    """Build an atomic 1-element x64 40-byte INPUT array for a Win32 mouse wheel event."""
+    inputs = (INPUT * 1)()
+    inputs[0].type = INPUT_MOUSE
+    inputs[0].mi = MOUSEINPUT(
+        dx=0,
+        dy=0,
+        mouseData=wheel_delta & 0xFFFFFFFF,
+        dwFlags=MOUSEEVENTF_WHEEL,
+        time=0,
+        dwExtraInfo=0,
     )
     return inputs
 
@@ -365,6 +978,126 @@ def _default_start_menu_dirs() -> tuple[Path, ...]:
     return tuple(dirs)
 
 
+def _default_desktop_dirs() -> tuple[Path, ...]:
+    home = Path.home()
+    public = Path(os.environ.get("PUBLIC", r"C:\Users\Public"))
+    candidates = (
+        home / "Desktop",
+        home / "OneDrive" / "Desktop",
+        public / "Desktop",
+    )
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        try:
+            if candidate.is_dir():
+                resolved = candidate.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    dirs.append(candidate)
+        except OSError:
+            continue
+    return tuple(dirs)
+
+
+def _is_ignored_app_entry(name: str, app_id: str = "") -> bool:
+    """Return True for web URL entries, uninstallers, readme, or help shortcuts."""
+    lowered_id = app_id.strip().lower()
+    if lowered_id.startswith(("http://", "https://")):
+        return True
+    norm_name = normalize_app_name(name)
+    if not norm_name:
+        return True
+    if any(marker in norm_name for marker in _IGNORED_APP_SUBSTRINGS):
+        return True
+    return bool(_IGNORED_APP_WORD_RE.search(norm_name))
+
+
+def _default_load_start_apps() -> list[tuple[str, str]]:
+    """Query Windows StartApps via PowerShell and return filtered (name, app_id) pairs."""
+    if sys.platform != "win32":
+        return []
+    cmd = [
+        "powershell",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        (
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+            "Get-StartApps | ConvertTo-Json -Compress"
+        ),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=START_APPS_TIMEOUT_SECONDS,
+            creationflags=CREATE_NO_WINDOW,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return []
+        raw_output = (proc.stdout or "").strip().lstrip("\ufeff")
+        if not raw_output:
+            return []
+        parsed = json.loads(raw_output)
+    except Exception:
+        logger.debug("Failed loading Windows StartApps.", exc_info=True)
+        return []
+
+    if isinstance(parsed, Mapping):
+        raw_items: Sequence[Any] = (parsed,)
+    elif isinstance(parsed, list):
+        raw_items = parsed
+    else:
+        return []
+
+    entries: list[tuple[str, str]] = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        name = str(item.get("Name") or "").strip()
+        app_id = str(item.get("AppID") or "").strip()
+        if not name or not app_id:
+            continue
+        if _is_ignored_app_entry(name, app_id):
+            continue
+        entries.append((name, app_id))
+    return entries
+
+
+@dataclass(frozen=True, slots=True)
+class _AppEntry:
+    """Normalized launchable application entry from shortcuts or Windows StartApps."""
+
+    display_name: str
+    norm_name: str
+    tokens: tuple[str, ...]
+    acronym: str
+    source: str  # "shortcut" or "start_app"
+    target: str  # path to .lnk or StartApps AppID
+
+
+def _make_app_entry(display_name: str, *, source: str, target: str) -> _AppEntry | None:
+    cleaned_display = display_name.strip()
+    norm = normalize_app_name(cleaned_display)
+    if not norm:
+        return None
+    tokens = tuple(norm.split())
+    acronym = "".join(tok[0] for tok in tokens if tok) if len(tokens) >= 2 else ""
+    return _AppEntry(
+        display_name=cleaned_display,
+        norm_name=norm,
+        tokens=tokens,
+        acronym=acronym,
+        source=source,
+        target=target,
+    )
+
+
 def _default_startfile(target: str) -> None:
     startfile = getattr(os, "startfile", None)
     if startfile is None:
@@ -399,11 +1132,105 @@ def _default_timer_factory(interval_s: float, callback: Callable[[], None]) -> t
     return timer
 
 
+def _default_screenshot() -> Any:
+    from PIL import ImageGrab  # noqa: PLC0415
+
+    return ImageGrab.grab()
+
+
+def _default_battery_info() -> Any:
+    import psutil  # noqa: PLC0415
+
+    return psutil.sensors_battery()
+
+
+def _default_resources_info() -> tuple[float, float]:
+    import psutil  # noqa: PLC0415
+
+    cpu_pct = float(psutil.cpu_percent(interval=0.1))
+    ram_pct = float(psutil.virtual_memory().percent)
+    return (cpu_pct, ram_pct)
+
+
+def _default_process_iter() -> Iterable[Any]:
+    import psutil  # noqa: PLC0415
+
+    return psutil.process_iter(["pid", "name"])
+
+
+def _strip_exe_suffix(name: str) -> str:
+    cleaned = name.strip()
+    if cleaned.lower().endswith(".exe"):
+        stripped = cleaned[:-4].strip()
+        if stripped:
+            return stripped
+    return cleaned
+
+
+def _default_win32_clipboard_read() -> str:
+    win_dll_cls = getattr(ctypes, "WinDLL", None)
+    if win_dll_cls is None:
+        raise RuntimeError("ctypes.WinDLL is unavailable on this platform")
+    user32 = win_dll_cls("user32", use_last_error=True)
+    kernel32 = win_dll_cls("kernel32", use_last_error=True)
+
+    open_clipboard = user32.OpenClipboard
+    open_clipboard.argtypes = (ctypes.c_void_p,)
+    open_clipboard.restype = ctypes.c_int
+
+    close_clipboard = user32.CloseClipboard
+    close_clipboard.argtypes = ()
+    close_clipboard.restype = ctypes.c_int
+
+    is_format_available = user32.IsClipboardFormatAvailable
+    is_format_available.argtypes = (ctypes.c_uint,)
+    is_format_available.restype = ctypes.c_int
+
+    get_clipboard_data = user32.GetClipboardData
+    get_clipboard_data.argtypes = (ctypes.c_uint,)
+    get_clipboard_data.restype = ctypes.c_void_p
+
+    global_lock = kernel32.GlobalLock
+    global_lock.argtypes = (ctypes.c_void_p,)
+    global_lock.restype = ctypes.c_void_p
+
+    global_unlock = kernel32.GlobalUnlock
+    global_unlock.argtypes = (ctypes.c_void_p,)
+    global_unlock.restype = ctypes.c_int
+
+    if not open_clipboard(None):
+        raise RuntimeError("Could not open Windows clipboard")
+    try:
+        if not is_format_available(CF_UNICODETEXT):
+            return ""
+        handle = get_clipboard_data(CF_UNICODETEXT)
+        if not handle:
+            return ""
+        locked_ptr = global_lock(handle)
+        if not locked_ptr:
+            return ""
+        try:
+            return str(ctypes.wstring_at(locked_ptr))
+        finally:
+            global_unlock(handle)
+    finally:
+        close_clipboard()
+
+
 StartfileFn = Callable[[str], Any]
 PopenFn = Callable[..., Any]
 WebbrowserOpenFn = Callable[[str], Any]
 WmiRunnerFn = Callable[[list[str], float], Any]
 TimerFactoryFn = Callable[[float, Callable[[], None]], Any]
+ScreenshotFn = Callable[[], Any]
+NowFn = Callable[[], datetime]
+BatteryFn = Callable[[], Any]
+ResourcesFn = Callable[[], tuple[float, float]]
+SystemInfoFn = Callable[[str], OSActionResult | str]
+ClipboardReadFn = Callable[[], str]
+ProcessIterFn = Callable[[], Iterable[Any]]
+StartAppsLoaderFn = Callable[[], Sequence[tuple[str, str]]]
+UrlOpenerFn = Callable[..., Any]
 
 
 class NullOSActionExecutor:
@@ -435,10 +1262,24 @@ class Win32OSActionExecutor:
         window_backend: WindowBackend | None = None,
         on_timer_finished: Callable[[str], None] | None = None,
         start_menu_dirs: Sequence[Path] | None = None,
+        desktop_dirs: Sequence[Path] | None = None,
+        start_apps_loader_fn: StartAppsLoaderFn | None = None,
         chime_fn: Callable[[], Any] | None = None,
         power_backend: PowerBackend | None = None,
         which_fn: Callable[[str], str | None] | None = None,
         timer_factory: TimerFactoryFn | None = None,
+        home_dir: Path | None = None,
+        screenshot_fn: ScreenshotFn | None = None,
+        now_fn: NowFn | None = None,
+        battery_fn: BatteryFn | None = None,
+        resources_fn: ResourcesFn | None = None,
+        system_info_fn: SystemInfoFn | None = None,
+        clipboard_read_fn: ClipboardReadFn | None = None,
+        process_iter_fn: ProcessIterFn | None = None,
+        macros: Mapping[str, Sequence[MacroStep]] | None = None,
+        spotify_client_id: str = "",
+        spotify_client_secret: str = "",
+        url_opener_fn: UrlOpenerFn | None = None,
     ) -> None:
         self._startfile_fn: StartfileFn = startfile_fn or _default_startfile
         self._popen_fn: PopenFn = popen_fn or _default_popen
@@ -454,21 +1295,70 @@ class Win32OSActionExecutor:
             if start_menu_dirs is not None
             else _default_start_menu_dirs()
         )
+        if desktop_dirs is not None:
+            self._desktop_dirs: tuple[Path, ...] = tuple(Path(p) for p in desktop_dirs)
+        elif start_menu_dirs is not None:
+            self._desktop_dirs = ()
+        else:
+            self._desktop_dirs = _default_desktop_dirs()
+
+        if start_apps_loader_fn is not None:
+            self._start_apps_loader_fn: StartAppsLoaderFn = start_apps_loader_fn
+        elif start_menu_dirs is not None or desktop_dirs is not None:
+            self._start_apps_loader_fn = lambda: ()
+        else:
+            self._start_apps_loader_fn = _default_load_start_apps
         self._chime_fn: Callable[[], Any] = chime_fn or play_timer_chime
         self._which_fn: Callable[[str], str | None] = which_fn or shutil.which
         self._timer_factory: TimerFactoryFn = timer_factory or _default_timer_factory
+        self._home_dir: Path | None = Path(home_dir) if home_dir is not None else None
+        self._screenshot_fn: ScreenshotFn = screenshot_fn or _default_screenshot
+        self._now_fn: NowFn = now_fn or datetime.now
+        self._battery_fn: BatteryFn = battery_fn or _default_battery_info
+        self._resources_fn: ResourcesFn = resources_fn or _default_resources_info
+        self._system_info_fn: SystemInfoFn | None = system_info_fn
+        self._clipboard_read_fn: ClipboardReadFn = (
+            clipboard_read_fn or _default_win32_clipboard_read
+        )
+        self._process_iter_fn: ProcessIterFn = process_iter_fn or _default_process_iter
+        self._custom_process_iter_injected: bool = process_iter_fn is not None
+        merged_macros: dict[str, tuple[MacroStep, ...]] = dict(BUILTIN_MACROS)
+        if macros:
+            for name, steps in macros.items():
+                norm_name = normalize_app_name(name).replace(" ", "_")
+                if norm_name:
+                    merged_macros[norm_name] = tuple(steps)
+        self._macros: dict[str, tuple[MacroStep, ...]] = merged_macros
 
         self._app_index_lock = threading.Lock()
-        self._app_index: dict[str, Path] | None = None
+        self._app_entries: tuple[_AppEntry, ...] | None = None
 
         self._timers_lock = threading.Lock()
         self._active_timers: set[Any] = set()
 
+        self._url_opener_fn: UrlOpenerFn = url_opener_fn or urllib.request.urlopen
+        self._spotify_lock = threading.Lock()
+        self._spotify_client_id: str = str(spotify_client_id or "").strip()
+        self._spotify_client_secret: str = str(spotify_client_secret or "").strip()
+        self._spotify_token: str = ""
+        self._spotify_token_expires_at: float = 0.0
+
+    def configure_spotify(self, client_id: str, client_secret: str) -> None:
+        """Hot-update Spotify Web API credentials and invalidate any cached OAuth token."""
+        new_id = str(client_id or "").strip()
+        new_secret = str(client_secret or "").strip()
+        with self._spotify_lock:
+            if new_id != self._spotify_client_id or new_secret != self._spotify_client_secret:
+                self._spotify_client_id = new_id
+                self._spotify_client_secret = new_secret
+                self._spotify_token = ""
+                self._spotify_token_expires_at = 0.0
+
     def supports(self, tool_name: str) -> bool:
-        return tool_name in SUPPORTED_TOOLS
+        return tool_name in SUPPORTED_OS_TOOLS
 
     def execute_tool(self, tool_name: str, args: Mapping[str, Any]) -> OSActionResult:
-        if tool_name not in SUPPORTED_TOOLS:
+        if tool_name not in SUPPORTED_OS_TOOLS:
             return OSActionResult(ok=False, message=f"Unsupported OS tool: {tool_name}")
 
         safe_args = args if isinstance(args, Mapping) else {}
@@ -481,6 +1371,18 @@ class Win32OSActionExecutor:
                 return self._web_search(
                     query=str(safe_args.get("query", "")),
                     engine=str(safe_args.get("engine", "google")),
+                )
+            if tool_name == "play_media":
+                raw_autoplay = safe_args.get("autoplay", True)
+                autoplay = (
+                    raw_autoplay
+                    if isinstance(raw_autoplay, bool)
+                    else str(raw_autoplay).strip().lower() not in {"false", "0", "no"}
+                )
+                return self._play_media(
+                    query=str(safe_args.get("query", "")),
+                    platform=str(safe_args.get("platform", "spotify")),
+                    autoplay=autoplay,
                 )
             if tool_name == "window_action":
                 return self._window_action(
@@ -503,6 +1405,25 @@ class Win32OSActionExecutor:
                 )
             if tool_name == "system_power":
                 return self._system_power(str(safe_args.get("action", "")))
+            if tool_name == "press_hotkey":
+                return self._press_hotkey(str(safe_args.get("keys", "")))
+            if tool_name == "open_url":
+                return self._open_url(str(safe_args.get("url", "")))
+            if tool_name == "open_folder":
+                return self._open_folder(str(safe_args.get("folder", "")))
+            if tool_name == "take_screenshot":
+                return self._take_screenshot(str(safe_args.get("mode", "full")))
+            if tool_name == "system_info":
+                return self._system_info(str(safe_args.get("kind", "time")))
+            if tool_name == "clipboard_read":
+                return self._clipboard_read()
+            if tool_name == "scroll_page":
+                return self._scroll_page(
+                    direction=str(safe_args.get("direction", "down")),
+                    amount=safe_args.get("amount", 3),
+                )
+            if tool_name == "run_macro":
+                return self._run_macro(str(safe_args.get("macro", "")))
         except Exception as exc:  # noqa: BLE001
             logger.warning("OS action %s failed: %s", tool_name, exc, exc_info=True)
             return OSActionResult(ok=False, message=f"{tool_name} failed: {exc}")
@@ -554,47 +1475,187 @@ class Win32OSActionExecutor:
         self._power_backend = _Win32PowerBackend()
         return self._power_backend
 
-    def _get_app_index(self) -> dict[str, Path]:
+    def _get_app_entries(self) -> tuple[_AppEntry, ...]:
         with self._app_index_lock:
-            if self._app_index is not None:
-                return self._app_index
-            index: dict[str, Path] = {}
+            if self._app_entries is not None:
+                return self._app_entries
+
+            entries: list[_AppEntry] = []
+            seen_keys: set[tuple[str, str]] = set()
+
+            def _add_shortcut(path: Path) -> None:
+                if not path.is_file():
+                    return
+                if _is_ignored_app_entry(path.stem):
+                    return
+                entry = _make_app_entry(path.stem, source="shortcut", target=str(path))
+                if entry is None:
+                    return
+                key = ("shortcut", entry.norm_name)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    entries.append(entry)
+
             for root in self._start_menu_dirs:
                 if not root.exists():
                     continue
                 try:
                     for path in sorted(root.rglob("*.lnk")):
-                        if not path.is_file():
-                            continue
-                        norm = normalize_app_name(path.stem)
-                        if norm and norm not in index:
-                            index[norm] = path
+                        _add_shortcut(path)
                 except Exception:
                     logger.debug("Failed scanning Start Menu dir %s", root, exc_info=True)
-            self._app_index = index
-            return self._app_index
 
-    def _match_indexed_shortcut(self, norm_query: str) -> tuple[str, Path] | None:
+            for root in self._desktop_dirs:
+                if not root.exists():
+                    continue
+                try:
+                    for path in sorted(root.glob("*.lnk")):
+                        _add_shortcut(path)
+                except Exception:
+                    logger.debug("Failed scanning Desktop dir %s", root, exc_info=True)
+
+            try:
+                start_apps = self._start_apps_loader_fn()
+            except Exception:
+                logger.debug("Failed loading StartApps entries.", exc_info=True)
+                start_apps = ()
+
+            for raw_name, raw_app_id in start_apps:
+                name = str(raw_name or "").strip()
+                app_id = str(raw_app_id or "").strip()
+                if not name or not app_id or _is_ignored_app_entry(name, app_id):
+                    continue
+                entry = _make_app_entry(name, source="start_app", target=app_id)
+                if entry is None:
+                    continue
+                key = ("start_app", entry.norm_name)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    entries.append(entry)
+
+            self._app_entries = tuple(entries)
+            return self._app_entries
+
+    def _find_best_app_match(self, norm_query: str) -> _AppEntry | None:
         if not norm_query:
             return None
-        index = self._get_app_index()
-        if not index:
+        entries = self._get_app_entries()
+        if not entries:
             return None
 
-        if norm_query in index:
-            return (norm_query, index[norm_query])
+        candidate_queries: list[str] = []
+        expanded = SPOKEN_APP_NICKNAMES.get(norm_query)
+        if expanded:
+            candidate_queries.append(expanded)
+        if norm_query not in candidate_queries:
+            candidate_queries.append(norm_query)
 
-        prefix_matches = [name for name in index if name.startswith(norm_query)]
-        if prefix_matches:
-            best = min(prefix_matches, key=lambda n: (len(n), n))
-            return (best, index[best])
+        best_score: tuple[int, float, int, int, int, str] | None = None
+        best_entry: _AppEntry | None = None
 
-        substring_matches = [name for name in index if norm_query in name]
-        if substring_matches:
-            best = min(substring_matches, key=lambda n: (len(n), n))
-            return (best, index[best])
+        for q_idx, query in enumerate(candidate_queries):
+            q_tokens = tuple(query.split())
+            q_token_set = set(q_tokens)
 
-        return None
+            for entry in entries:
+                source_rank = 0 if entry.source == "shortcut" else 1
+                score: tuple[int, float, int, int, int, str] | None = None
+
+                # Tier 1: Exact normalized display name match
+                if entry.norm_name == query:
+                    score = (
+                        1,
+                        0.0,
+                        q_idx,
+                        source_rank,
+                        len(entry.norm_name),
+                        entry.norm_name,
+                    )
+                # Tier 2: Acronym match or normalized prefix match
+                elif entry.acronym and entry.acronym == query:
+                    score = (
+                        2,
+                        0.0,
+                        q_idx,
+                        source_rank,
+                        len(entry.norm_name),
+                        entry.norm_name,
+                    )
+                elif entry.norm_name.startswith(query):
+                    prefix_rank = 1.0 if entry.norm_name.startswith(f"{query} ") else 2.0
+                    score = (
+                        2,
+                        prefix_rank,
+                        q_idx,
+                        source_rank,
+                        len(entry.norm_name),
+                        entry.norm_name,
+                    )
+                # Tier 3: All query tokens present in candidate name tokens
+                elif q_token_set and q_token_set.issubset(entry.tokens):
+                    extra_tokens = float(len(entry.tokens) - len(q_token_set))
+                    score = (
+                        3,
+                        extra_tokens,
+                        q_idx,
+                        source_rank,
+                        len(entry.norm_name),
+                        entry.norm_name,
+                    )
+                # Tier 4: Substring match (prefer shortest candidate)
+                elif len(query) >= 2 and query in entry.norm_name:
+                    score = (
+                        4,
+                        float(len(entry.norm_name)),
+                        q_idx,
+                        source_rank,
+                        len(entry.norm_name),
+                        entry.norm_name,
+                    )
+                # Tier 5: Fuzzy match (catches minor STT typos)
+                elif len(query) >= 3:
+                    ratio = difflib.SequenceMatcher(None, query, entry.norm_name).ratio()
+                    if ratio >= FUZZY_APP_MATCH_THRESHOLD:
+                        score = (
+                            5,
+                            -ratio,
+                            q_idx,
+                            source_rank,
+                            len(entry.norm_name),
+                            entry.norm_name,
+                        )
+
+                if score is not None and (best_score is None or score < best_score):
+                    best_score = score
+                    best_entry = entry
+
+        return best_entry
+
+    def _launch_app_entry(self, entry: _AppEntry) -> OSActionResult:
+        if entry.source == "start_app":
+            shell_target = f"shell:AppsFolder\\{entry.target}"
+            self._popen_fn(["explorer.exe", shell_target])
+            return OSActionResult(
+                ok=True,
+                message=f"Abriendo {entry.display_name}.",
+                data={
+                    "app": entry.display_name,
+                    "target": shell_target,
+                    "app_id": entry.target,
+                    "source": "start_app",
+                },
+            )
+
+        self._launch_target(entry.target)
+        return OSActionResult(
+            ok=True,
+            message=f"Abriendo {entry.display_name}.",
+            data={
+                "app": entry.display_name,
+                "target": entry.target,
+                "source": "shortcut",
+            },
+        )
 
     def _launch_target(self, target: str) -> None:
         lowered = target.lower()
@@ -615,55 +1676,40 @@ class Win32OSActionExecutor:
     # ------------------------------------------------------------------
 
     def _open_app(self, app_name: str) -> OSActionResult:
-        raw_name = app_name.strip()
-        norm_query = normalize_app_name(raw_name)
+        clean_raw = _strip_exe_suffix(app_name)
+        norm_query = normalize_app_name(clean_raw)
         if not norm_query:
-            return OSActionResult(ok=False, message="App name is required")
+            return OSActionResult(ok=False, message="Necesito el nombre de la aplicación.")
 
-        # 1. Direct curated system aliases (calc, notepad, explorer, ms-settings:, code, ...)
+        # 1. Direct curated system aliases (calc, notepad, explorer, ms-settings:, powershell, ...)
         direct_target = DIRECT_APP_ALIASES.get(norm_query)
         if direct_target is not None:
             self._launch_target(direct_target)
             return OSActionResult(
                 ok=True,
-                message=f"Opened {raw_name}",
-                data={"app": raw_name, "target": direct_target, "source": "alias"},
+                message=f"Abriendo {clean_raw}.",
+                data={"app": clean_raw, "target": direct_target, "source": "alias"},
             )
 
-        # 2. Popular app aliases: prefer Start Menu .lnk shortcut if present, else curated fallback
-        popular = POPULAR_APP_ALIASES.get(norm_query)
+        # 2. Ranked match across Start Menu + Desktop .lnk shortcuts and Windows StartApps
+        matched_entry = self._find_best_app_match(norm_query)
+        if matched_entry is not None:
+            return self._launch_app_entry(matched_entry)
+
+        # 3. Fallback to popular app aliases (URIs / executables) or safe PATH lookup
+        expanded_query = SPOKEN_APP_NICKNAMES.get(norm_query, norm_query)
+        popular = POPULAR_APP_ALIASES.get(norm_query) or POPULAR_APP_ALIASES.get(expanded_query)
         if popular is not None:
-            shortcut_query, fallback_target = popular
-            matched = self._match_indexed_shortcut(shortcut_query) or self._match_indexed_shortcut(
-                norm_query
-            )
-            if matched is not None:
-                _, lnk_path = matched
-                self._launch_target(str(lnk_path))
+            _, fallback_target = popular
+            is_uri = bool(_URI_SCHEME_RE.match(fallback_target.lower()))
+            if is_uri or self._custom_popen_injected or self._which_fn(fallback_target):
+                self._launch_target(fallback_target)
                 return OSActionResult(
                     ok=True,
-                    message=f"Opened {lnk_path.stem}",
-                    data={"app": lnk_path.stem, "target": str(lnk_path), "source": "shortcut"},
+                    message=f"Abriendo {clean_raw}.",
+                    data={"app": clean_raw, "target": fallback_target, "source": "alias"},
                 )
-            self._launch_target(fallback_target)
-            return OSActionResult(
-                ok=True,
-                message=f"Opened {raw_name}",
-                data={"app": raw_name, "target": fallback_target, "source": "alias"},
-            )
 
-        # 3. Start Menu .lnk index match (exact > prefix > substring)
-        matched = self._match_indexed_shortcut(norm_query)
-        if matched is not None:
-            _, lnk_path = matched
-            self._launch_target(str(lnk_path))
-            return OSActionResult(
-                ok=True,
-                message=f"Opened {lnk_path.stem}",
-                data={"app": lnk_path.stem, "target": str(lnk_path), "source": "shortcut"},
-            )
-
-        # 4. Safe PATH executable fallback for single-token names (no shell=True)
         token = norm_query.replace(" ", "")
         if _SAFE_EXE_TOKEN_RE.match(token):
             found = self._which_fn(f"{token}.exe") or self._which_fn(token)
@@ -671,11 +1717,11 @@ class Win32OSActionExecutor:
                 self._popen_fn([found])
                 return OSActionResult(
                     ok=True,
-                    message=f"Opened {raw_name}",
-                    data={"app": raw_name, "target": found, "source": "path"},
+                    message=f"Abriendo {clean_raw}.",
+                    data={"app": clean_raw, "target": found, "source": "path"},
                 )
 
-        return OSActionResult(ok=False, message=f"Application not found: {raw_name}")
+        return OSActionResult(ok=False, message=f"No encontré la aplicación {clean_raw}.")
 
     def _web_search(self, *, query: str, engine: str = "google") -> OSActionResult:
         cleaned_query = query.strip()
@@ -698,8 +1744,336 @@ class Win32OSActionExecutor:
             data={"engine": resolved_engine, "query": cleaned_query, "url": url},
         )
 
+    def _read_url_response(
+        self,
+        request: urllib.request.Request,
+        *,
+        timeout: float = MEDIA_HTTP_TIMEOUT_SECONDS,
+    ) -> bytes:
+        raw_resp = self._url_opener_fn(request, timeout=timeout)
+        if hasattr(raw_resp, "__enter__"):
+            with raw_resp as resp:
+                data = resp.read()
+        else:
+            try:
+                data = raw_resp.read()
+            finally:
+                close_fn = getattr(raw_resp, "close", None)
+                if callable(close_fn):
+                    close_fn()
+        return data if isinstance(data, bytes) else str(data).encode("utf-8")
+
+    def _get_spotify_access_token(self) -> str | None:
+        with self._spotify_lock:
+            client_id = self._spotify_client_id or os.environ.get("SPOTIFY_CLIENT_ID", "").strip()
+            client_secret = (
+                self._spotify_client_secret
+                or os.environ.get("SPOTIFY_CLIENT_SECRET", "").strip()
+            )
+            if not client_id or not client_secret:
+                return None
+            if self._spotify_token and time.monotonic() < self._spotify_token_expires_at:
+                return self._spotify_token
+
+        basic = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode("ascii")
+        req = urllib.request.Request(
+            SPOTIFY_TOKEN_URL,
+            data=b"grant_type=client_credentials",
+            headers={
+                "Authorization": f"Basic {basic}",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        raw_bytes = self._read_url_response(req, timeout=MEDIA_HTTP_TIMEOUT_SECONDS)
+        payload = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(payload, Mapping):
+            return None
+        token = str(payload.get("access_token") or "").strip()
+        if not token:
+            return None
+        expires_in = float(payload.get("expires_in", 3600) or 3600)
+        with self._spotify_lock:
+            self._spotify_token = token
+            self._spotify_token_expires_at = time.monotonic() + max(0.0, expires_in - 60.0)
+        return token
+
+    def _has_spotify_credentials(self) -> bool:
+        with self._spotify_lock:
+            client_id = self._spotify_client_id or os.environ.get("SPOTIFY_CLIENT_ID", "").strip()
+            client_secret = (
+                self._spotify_client_secret
+                or os.environ.get("SPOTIFY_CLIENT_SECRET", "").strip()
+            )
+        return bool(client_id and client_secret)
+
+    def _spotify_fetch_candidates(
+        self,
+        search_query: str,
+        token: str,
+    ) -> list[_SpotifyCandidate]:
+        search_url = (
+            f"{SPOTIFY_SEARCH_URL}?q={urllib.parse.quote_plus(search_query)}"
+            f"&type=track,artist&limit={SPOTIFY_SEARCH_LIMIT}"
+        )
+        req = urllib.request.Request(
+            search_url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+            },
+            method="GET",
+        )
+        raw_bytes = self._read_url_response(req, timeout=MEDIA_HTTP_TIMEOUT_SECONDS)
+        payload = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(payload, Mapping):
+            return []
+
+        candidates: list[_SpotifyCandidate] = []
+
+        tracks_obj = payload.get("tracks")
+        if isinstance(tracks_obj, Mapping):
+            track_items = tracks_obj.get("items")
+            if isinstance(track_items, list):
+                for idx, track in enumerate(track_items):
+                    if not isinstance(track, Mapping):
+                        continue
+                    uri = str(track.get("uri") or "").strip()
+                    name = str(track.get("name") or "").strip()
+                    if not uri or not name:
+                        continue
+                    raw_artists = track.get("artists")
+                    artist_names: list[str] = []
+                    if isinstance(raw_artists, list):
+                        for artist_obj in raw_artists:
+                            if isinstance(artist_obj, Mapping):
+                                artist_name = str(artist_obj.get("name") or "").strip()
+                                if artist_name:
+                                    artist_names.append(artist_name)
+                    candidates.append(
+                        _SpotifyCandidate(
+                            kind="track",
+                            uri=uri,
+                            name=name,
+                            artists=tuple(artist_names),
+                            spotify_index=idx,
+                        )
+                    )
+
+        artists_obj = payload.get("artists")
+        if isinstance(artists_obj, Mapping):
+            artist_items = artists_obj.get("items")
+            if isinstance(artist_items, list):
+                for idx, artist in enumerate(artist_items):
+                    if not isinstance(artist, Mapping):
+                        continue
+                    uri = str(artist.get("uri") or "").strip()
+                    name = str(artist.get("name") or "").strip()
+                    if not uri or not name:
+                        continue
+                    candidates.append(
+                        _SpotifyCandidate(
+                            kind="artist",
+                            uri=uri,
+                            name=name,
+                            artists=(name,),
+                            spotify_index=idx,
+                        )
+                    )
+
+        return candidates
+
+    def _spotify_search_first_playable(self, query: str) -> tuple[str, str, str] | None:
+        token = self._get_spotify_access_token()
+        if not token:
+            return None
+
+        parsed = _parse_spotify_query(query)
+        if not parsed.search_query:
+            return None
+
+        candidates_by_uri: dict[str, _SpotifyCandidate] = {}
+        best_candidate: _SpotifyCandidate | None = None
+        best_score: tuple[float, float, float] | None = None
+
+        def _evaluate_batch(batch: Sequence[_SpotifyCandidate]) -> None:
+            nonlocal best_candidate, best_score
+            for cand in batch:
+                if cand.uri in candidates_by_uri:
+                    continue
+                candidates_by_uri[cand.uri] = cand
+                scored = _score_spotify_candidate(parsed, cand)
+                if scored is None:
+                    continue
+                if best_score is None or scored[0] > best_score[0]:
+                    best_score = scored
+                    best_candidate = cand
+
+        # Pass 1: clean full query (connectors & filler stripped) with limit=10
+        _evaluate_batch(self._spotify_fetch_candidates(parsed.search_query, token))
+
+        # Pass 2: if Pass 1 did not yield a strong match, search subqueries (e.g. song
+        # clause or sliding slices to recover from a misheard band name) and rank ALL
+        # collected candidates against the full original query.
+        if best_score is None or not _is_strong_spotify_match(best_score):
+            for sub_query in _build_spotify_fallback_queries(parsed):
+                try:
+                    sub_batch = self._spotify_fetch_candidates(sub_query, token)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(
+                        "Spotify fallback subquery %r failed: %s",
+                        sub_query,
+                        exc,
+                    )
+                    continue
+                _evaluate_batch(sub_batch)
+                if best_score is not None and _is_strong_spotify_match(best_score):
+                    break
+
+        if best_candidate is None:
+            logger.info(
+                "Spotify search rejected all %d candidates for query=%r (below threshold).",
+                len(candidates_by_uri),
+                parsed.raw_query,
+            )
+            return None
+
+        if best_candidate.kind == "artist":
+            return (best_candidate.uri, best_candidate.name, "")
+        return (best_candidate.uri, best_candidate.name, best_candidate.primary_artist)
+
+    def _play_media(
+        self,
+        *,
+        query: str,
+        platform: str = "spotify",
+        autoplay: bool = True,
+    ) -> OSActionResult:
+        cleaned_query = query.strip()
+        if not cleaned_query:
+            return OSActionResult(ok=False, message="Necesito el nombre de la canción o video.")
+
+        norm_platform = (platform or "spotify").strip().lower()
+
+        if norm_platform == "spotify":
+            parsed = _parse_spotify_query(cleaned_query)
+            display_query = parsed.clean_query or cleaned_query
+            search_term = parsed.search_query or display_query
+            search_uri = f"spotify:search:{urllib.parse.quote(search_term, safe='')}"
+            if not autoplay:
+                self._startfile_fn(search_uri)
+                return OSActionResult(
+                    ok=True,
+                    message=f"Buscando {display_query} en Spotify.",
+                    data={"uri": search_uri},
+                )
+
+            if not self._has_spotify_credentials():
+                self._startfile_fn(search_uri)
+                return OSActionResult(
+                    ok=True,
+                    message=(
+                        f"Abrí la búsqueda de {display_query} en Spotify. "
+                        "Para reproducir automáticamente, agrega tu Client ID y Secret de Spotify "
+                        "en Settings."
+                    ),
+                    data={"uri": search_uri, "autoplay_fallback": True},
+                )
+
+            resolved: tuple[str, str, str] | None = None
+            lookup_failed = False
+            try:
+                resolved = self._spotify_search_first_playable(cleaned_query)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Spotify Web API lookup failed, falling back to search URI: %s", exc)
+                resolved = None
+                lookup_failed = True
+
+            if resolved is not None:
+                uri, name, artist = resolved
+                play_uri = f"{uri}:play"
+                self._startfile_fn(play_uri)
+                msg = (
+                    f"Reproduciendo {name} de {artist} en Spotify."
+                    if artist
+                    else f"Reproduciendo {name} en Spotify."
+                )
+                return OSActionResult(ok=True, message=msg, data={"uri": play_uri})
+
+            self._startfile_fn(search_uri)
+            if lookup_failed:
+                fallback_msg = (
+                    f"No pude consultar Spotify en este momento; te abrí la búsqueda de "
+                    f"{display_query} en Spotify."
+                )
+            else:
+                fallback_msg = (
+                    f"No encontré una coincidencia exacta para '{display_query}' en Spotify; "
+                    "te abrí la búsqueda en Spotify."
+                )
+            return OSActionResult(
+                ok=True,
+                message=fallback_msg,
+                data={
+                    "uri": search_uri,
+                    "autoplay_fallback": True,
+                    "no_match": not lookup_failed,
+                },
+            )
+
+        if norm_platform in {"youtube", "yt"}:
+            search_url = (
+                f"https://www.youtube.com/results?search_query="
+                f"{urllib.parse.quote_plus(cleaned_query)}"
+            )
+            if not autoplay:
+                self._webbrowser_open_fn(search_url)
+                return OSActionResult(
+                    ok=True,
+                    message=f"Buscando {cleaned_query} en YouTube.",
+                    data={"url": search_url},
+                )
+
+            watch_url: str | None = None
+            try:
+                req = urllib.request.Request(
+                    search_url,
+                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                    method="GET",
+                )
+                html_bytes = self._read_url_response(req, timeout=MEDIA_HTTP_TIMEOUT_SECONDS)
+                match = _YOUTUBE_VIDEO_ID_RE.search(html_bytes.decode("utf-8", errors="ignore"))
+                if match is not None:
+                    watch_url = f"https://www.youtube.com/watch?v={match.group(1)}"
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "YouTube autoplay lookup failed, falling back to search URL: %s",
+                    exc,
+                )
+
+            if watch_url:
+                self._webbrowser_open_fn(watch_url)
+                return OSActionResult(
+                    ok=True,
+                    message=f"Reproduciendo {cleaned_query} en YouTube.",
+                    data={"url": watch_url},
+                )
+
+            self._webbrowser_open_fn(search_url)
+            return OSActionResult(
+                ok=True,
+                message=f"Buscando {cleaned_query} en YouTube.",
+                data={"url": search_url, "autoplay_fallback": True},
+            )
+
+        return OSActionResult(
+            ok=False,
+            message=f"Plataforma multimedia no soportada: {platform}",
+        )
+
     def _match_windows(self, windows: Sequence[WindowInfo], app_name: str) -> list[WindowInfo]:
-        norm_query = normalize_app_name(app_name)
+        norm_query = normalize_app_name(_strip_exe_suffix(app_name))
         if not norm_query:
             return []
 
@@ -843,10 +2217,111 @@ class Win32OSActionExecutor:
         # Map Spanish alias for Windows Explorer as well
         return DIRECT_APP_ALIASES.get(norm) in PROTECTED_PROCESSES
 
+    def close_app(self, app_name: str) -> OSActionResult:
+        """Close a running user application or all open user windows politely."""
+        return self._close_app(app_name)
+
+    def _close_all_windows(self) -> OSActionResult:
+        backend = self._resolve_window_backend()
+        if backend is None:
+            return OSActionResult(ok=False, message="Window management backend unavailable")
+
+        current_pid = os.getpid()
+        closed_hwnds: list[int] = []
+        for win in backend.list_visible_windows():
+            proc_lower = win.process_name.strip().lower()
+            if proc_lower in _PROTECTED_PROCESS_NAMES:
+                continue
+            if win.pid == current_pid:
+                continue
+            title_lower = win.title.casefold()
+            if any(marker in title_lower for marker in _SELF_WINDOW_TITLE_MARKERS):
+                continue
+            if backend.post_close(win.hwnd):
+                closed_hwnds.append(win.hwnd)
+
+        closed = len(closed_hwnds)
+        if closed == 0:
+            return OSActionResult(
+                ok=True,
+                message="No hay ventanas de usuario abiertas para cerrar.",
+                data={"app_name": "all", "closed_hwnds": [], "count": 0},
+            )
+
+        return OSActionResult(
+            ok=True,
+            message=f"Cerrando {closed} ventanas abiertas.",
+            data={"app_name": "all", "closed_hwnds": closed_hwnds, "count": closed},
+        )
+
+    def _terminate_matching_processes(self, app_name: str) -> list[int]:
+        """Terminate non-protected user processes matching ``app_name`` by normalized stem."""
+        target_stem = normalize_app_name(_strip_exe_suffix(app_name))
+        if not target_stem or target_stem in _PROTECTED_STEMS:
+            return []
+
+        candidate_stems: set[str] = {target_stem}
+        direct_alias = DIRECT_APP_ALIASES.get(target_stem)
+        if direct_alias and direct_alias.lower().endswith(".exe"):
+            alias_stem = normalize_app_name(_strip_exe_suffix(direct_alias))
+            if alias_stem and alias_stem not in _PROTECTED_STEMS:
+                candidate_stems.add(alias_stem)
+        popular_alias = POPULAR_APP_ALIASES.get(target_stem)
+        if popular_alias and popular_alias[1].lower().endswith(".exe"):
+            alias_stem = normalize_app_name(_strip_exe_suffix(popular_alias[1]))
+            if alias_stem and alias_stem not in _PROTECTED_STEMS:
+                candidate_stems.add(alias_stem)
+
+        current_pid = os.getpid()
+        terminated_pids: list[int] = []
+
+        try:
+            procs = self._process_iter_fn()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Process iteration failed while closing %r: %s", app_name, exc)
+            return []
+
+        for proc in procs:
+            try:
+                info = getattr(proc, "info", None)
+                if isinstance(info, Mapping):
+                    raw_pid = info.get("pid")
+                    raw_name = info.get("name")
+                else:
+                    raw_pid = getattr(proc, "pid", None)
+                    name_attr = getattr(proc, "name", None)
+                    raw_name = name_attr() if callable(name_attr) else name_attr
+
+                if raw_pid is None:
+                    continue
+                pid = int(raw_pid)
+                if pid <= 0 or pid == current_pid:
+                    continue
+
+                proc_lower = str(raw_name or "").strip().lower()
+                if not proc_lower or proc_lower in _PROTECTED_PROCESS_NAMES:
+                    continue
+
+                proc_stem = normalize_app_name(_strip_exe_suffix(proc_lower))
+                if not proc_stem or proc_stem in _PROTECTED_STEMS:
+                    continue
+                if proc_stem not in candidate_stems:
+                    continue
+
+                proc.terminate()
+                terminated_pids.append(pid)
+            except Exception:
+                continue
+
+        return terminated_pids
+
     def _close_app(self, app_name: str) -> OSActionResult:
         cleaned = app_name.strip()
         if not cleaned:
             return OSActionResult(ok=False, message="App name is required to close")
+
+        if _is_bulk_close_target(cleaned):
+            return self._close_all_windows()
 
         if self._is_protected_query(cleaned):
             return OSActionResult(
@@ -855,38 +2330,63 @@ class Win32OSActionExecutor:
                 data={"protected": True, "app_name": cleaned},
             )
 
+        clean_name = _strip_exe_suffix(cleaned)
         backend = self._resolve_window_backend()
-        if backend is None:
-            return OSActionResult(ok=False, message="Window management backend unavailable")
+        matches: list[WindowInfo] = []
+        if backend is not None:
+            matches = self._match_windows(backend.list_visible_windows(), cleaned)
 
-        matches = self._match_windows(backend.list_visible_windows(), cleaned)
-        if not matches:
-            return OSActionResult(ok=False, message=f"No open window found for {cleaned}")
+        if matches:
+            safe_matches = [
+                win
+                for win in matches
+                if win.process_name.strip().lower() not in PROTECTED_PROCESSES
+            ]
+            if not safe_matches:
+                blocked_proc = matches[0].process_name or cleaned
+                return OSActionResult(
+                    ok=False,
+                    message=f"Refused to close protected system process: {blocked_proc}",
+                    data={"protected": True, "process": blocked_proc},
+                )
 
-        safe_matches = [
-            win for win in matches if win.process_name.strip().lower() not in PROTECTED_PROCESSES
-        ]
-        if not safe_matches:
-            blocked_proc = matches[0].process_name or cleaned
+            closed_hwnds: list[int] = []
+            assert backend is not None
+            for win in safe_matches:
+                if backend.post_close(win.hwnd):
+                    closed_hwnds.append(win.hwnd)
+
+            if not closed_hwnds:
+                return OSActionResult(ok=False, message=f"Failed to send close signal to {cleaned}")
+
             return OSActionResult(
-                ok=False,
-                message=f"Refused to close protected system process: {blocked_proc}",
-                data={"protected": True, "process": blocked_proc},
+                ok=True,
+                message=f"Cerrando {clean_name}.",
+                data={
+                    "app_name": cleaned,
+                    "closed_hwnds": closed_hwnds,
+                    "count": len(closed_hwnds),
+                },
             )
 
-        closed_hwnds: list[int] = []
-        for win in safe_matches:
-            if backend.post_close(win.hwnd):
-                closed_hwnds.append(win.hwnd)
+        # Fallback for tray/minimized/background UWP user apps with 0 visible top-level windows.
+        terminated_pids = self._terminate_matching_processes(cleaned)
+        if terminated_pids:
+            return OSActionResult(
+                ok=True,
+                message=f"Cerrando {clean_name}.",
+                data={
+                    "app_name": cleaned,
+                    "terminated_pids": terminated_pids,
+                    "count": len(terminated_pids),
+                    "method": "terminate",
+                },
+            )
 
-        if not closed_hwnds:
-            return OSActionResult(ok=False, message=f"Failed to send close signal to {cleaned}")
+        if backend is None and not self._custom_process_iter_injected:
+            return OSActionResult(ok=False, message="Window management backend unavailable")
 
-        return OSActionResult(
-            ok=True,
-            message=f"Closed {cleaned}",
-            data={"app_name": cleaned, "closed_hwnds": closed_hwnds, "count": len(closed_hwnds)},
-        )
+        return OSActionResult(ok=False, message=f"No encontré {clean_name} abierto.")
 
     def _parse_wmi_output(self, result: Any) -> tuple[bool, str]:
         if hasattr(result, "returncode") and hasattr(result, "stdout"):
@@ -1112,3 +2612,386 @@ class Win32OSActionExecutor:
             )
 
         return OSActionResult(ok=False, message=f"Unsupported power action: {action}")
+
+    # ------------------------------------------------------------------
+    # Phase 2 OS control tools
+    # ------------------------------------------------------------------
+
+    def _resolve_home_dir(self) -> Path:
+        return self._home_dir if self._home_dir is not None else Path.home()
+
+    def _parse_hotkey(self, keys: str) -> tuple[list[int], int, bool, str] | OSActionResult:
+        raw = keys.strip()
+        if not raw:
+            return OSActionResult(ok=False, message="Se requiere una combinación de teclas.")
+
+        raw_parts = [part.strip().lower() for part in raw.split("+")]
+        if any(not part for part in raw_parts):
+            return OSActionResult(ok=False, message=f"Combinación de teclas inválida: {raw}")
+
+        modifier_vks: list[int] = []
+        modifier_names: list[str] = []
+        primary_key: tuple[str, int, bool] | None = None
+
+        for token in raw_parts:
+            mod_entry = _MODIFIER_KEY_MAP.get(token)
+            if mod_entry is not None:
+                canon_mod, mod_vk = mod_entry
+                if canon_mod not in modifier_names:
+                    modifier_names.append(canon_mod)
+                    modifier_vks.append(mod_vk)
+                continue
+
+            if primary_key is not None:
+                return OSActionResult(
+                    ok=False,
+                    message=f"Combinación de teclas inválida (múltiples teclas principales): {raw}",
+                )
+
+            special_entry = _SPECIAL_KEY_MAP.get(token)
+            if special_entry is not None:
+                primary_key = special_entry
+            elif len(token) == 1 and token.isascii() and token.isalnum():
+                primary_key = (token, ord(token.upper()), False)
+            else:
+                return OSActionResult(
+                    ok=False,
+                    message=f"Tecla no soportada en atajo: {token}",
+                )
+
+        if primary_key is None:
+            return OSActionResult(
+                ok=False,
+                message=f"El atajo debe incluir una tecla principal: {raw}",
+            )
+
+        key_name, key_vk, key_extended = primary_key
+        if {"ctrl", "alt"}.issubset(set(modifier_names)) and key_name == "delete":
+            return OSActionResult(
+                ok=False,
+                message="Atajo bloqueado por seguridad: Ctrl+Alt+Del.",
+                data={"blocked": True, "keys": raw},
+            )
+
+        canonical_combo = "+".join([*modifier_names, key_name])
+        return (modifier_vks, key_vk, key_extended, canonical_combo)
+
+    def _press_hotkey(self, keys: str) -> OSActionResult:
+        parsed = self._parse_hotkey(keys)
+        if isinstance(parsed, OSActionResult):
+            return parsed
+
+        modifier_vks, key_vk, key_extended, canonical_combo = parsed
+        send_fn = self._resolve_send_input()
+        if send_fn is None:
+            return OSActionResult(ok=False, message="SendInput no disponible para atajos.")
+
+        inputs = build_multi_hotkey_inputs(modifier_vks, key_vk, key_extended=key_extended)
+        expected = len(inputs)
+        sent = int(send_fn(expected, inputs, ctypes.sizeof(INPUT)))
+        if sent != expected:
+            return OSActionResult(
+                ok=False,
+                message=f"No se pudo enviar el atajo {canonical_combo} ({sent}/{expected}).",
+                data={"keys": canonical_combo, "sent": sent, "expected": expected},
+            )
+
+        return OSActionResult(
+            ok=True,
+            message=f"Atajo enviado: {canonical_combo}",
+            data={"keys": canonical_combo, "events": expected},
+        )
+
+    def _open_url(self, url: str) -> OSActionResult:
+        cleaned = url.strip()
+        if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+            return OSActionResult(ok=False, message=f"URL inválida: {url}")
+
+        parsed = urllib.parse.urlparse(cleaned)
+        scheme = parsed.scheme.lower()
+        if scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+            return OSActionResult(
+                ok=False,
+                message=f"Solo se permiten URLs http o https válidas: {cleaned}",
+            )
+
+        self._webbrowser_open_fn(cleaned)
+        return OSActionResult(
+            ok=True,
+            message=f"Abriendo {parsed.hostname}",
+            data={"url": cleaned, "scheme": scheme, "host": parsed.hostname},
+        )
+
+    def _open_folder(self, folder: str) -> OSActionResult:
+        raw = folder.strip()
+        if not raw or any(sep in raw for sep in ("/", "\\", "..", ":")):
+            return OSActionResult(ok=False, message=f"Carpeta no permitida: {folder}")
+
+        norm_folder = normalize_app_name(raw)
+        subdir_name = ALLOWED_USER_FOLDERS.get(norm_folder)
+        if subdir_name is None:
+            return OSActionResult(ok=False, message=f"Carpeta no reconocida: {raw}")
+
+        target_dir = self._resolve_home_dir() / subdir_name
+        target_dir.mkdir(parents=True, exist_ok=True)
+        self._startfile_fn(str(target_dir))
+        return OSActionResult(
+            ok=True,
+            message=f"Abriendo carpeta {subdir_name}",
+            data={"folder": norm_folder, "path": str(target_dir)},
+        )
+
+    def _take_screenshot(self, mode: str = "full") -> OSActionResult:
+        norm_mode = (mode or "full").strip().lower()
+        if norm_mode != "full":
+            return OSActionResult(ok=False, message=f"Modo de captura no soportado: {mode}")
+
+        image = self._screenshot_fn()
+        if image is None:
+            return OSActionResult(ok=False, message="No se pudo capturar la pantalla.")
+
+        screenshots_dir = self._resolve_home_dir() / "Pictures" / "Screenshots"
+        screenshots_dir.mkdir(parents=True, exist_ok=True)
+
+        now = self._now_fn()
+        timestamp = now.strftime("%Y%m%d_%H%M%S")
+        filename = f"numbana_{timestamp}.png"
+        out_path = screenshots_dir / filename
+        if out_path.exists():
+            filename = f"numbana_{timestamp}_{now.microsecond:06d}.png"
+            out_path = screenshots_dir / filename
+
+        image.save(out_path, format="PNG")
+        return OSActionResult(
+            ok=True,
+            message=f"Captura guardada en {filename}",
+            data={"path": str(out_path), "filename": filename, "mode": norm_mode},
+        )
+
+    def _system_info(self, kind: str = "time") -> OSActionResult:
+        norm_kind = (kind or "time").strip().lower()
+        if norm_kind not in ALLOWED_SYSTEM_INFO_KINDS:
+            return OSActionResult(
+                ok=False,
+                message=f"Tipo de información del sistema no soportado: {kind}",
+            )
+
+        if self._system_info_fn is not None:
+            custom = self._system_info_fn(norm_kind)
+            if isinstance(custom, OSActionResult):
+                return custom
+            return OSActionResult(ok=True, message=str(custom), data={"kind": norm_kind})
+
+        if norm_kind == "time":
+            now = self._now_fn()
+            hhmm = now.strftime("%H:%M")
+            return OSActionResult(
+                ok=True,
+                message=f"Son las {hhmm}.",
+                data={"kind": "time", "time": hhmm},
+            )
+
+        if norm_kind == "date":
+            now = self._now_fn()
+            day_name = _SPANISH_DAYS[now.weekday()]
+            month_name = _SPANISH_MONTHS[now.month - 1]
+            return OSActionResult(
+                ok=True,
+                message=f"Hoy es {day_name} {now.day} de {month_name} de {now.year}.",
+                data={"kind": "date", "date": now.date().isoformat()},
+            )
+
+        if norm_kind == "battery":
+            battery = self._battery_fn()
+            if battery is None:
+                return OSActionResult(
+                    ok=True,
+                    message="Sin batería detectada (PC de escritorio).",
+                    data={"kind": "battery", "present": False},
+                )
+            percent = max(0, min(100, int(round(float(battery.percent)))))
+            plugged = bool(getattr(battery, "power_plugged", False))
+            status = "conectada a corriente" if plugged else "usando batería"
+            return OSActionResult(
+                ok=True,
+                message=f"Batería al {percent}%, {status}.",
+                data={
+                    "kind": "battery",
+                    "present": True,
+                    "percent": percent,
+                    "plugged": plugged,
+                },
+            )
+
+        if norm_kind == "resources":
+            cpu_pct, ram_pct = self._resources_fn()
+            cpu_int = int(round(float(cpu_pct)))
+            ram_int = int(round(float(ram_pct)))
+            return OSActionResult(
+                ok=True,
+                message=f"CPU al {cpu_int}% y memoria RAM al {ram_int}%.",
+                data={
+                    "kind": "resources",
+                    "cpu_percent": float(cpu_pct),
+                    "ram_percent": float(ram_pct),
+                },
+            )
+
+        if norm_kind == "windows":
+            backend = self._resolve_window_backend()
+            if backend is None:
+                return OSActionResult(
+                    ok=False,
+                    message="No se pudieron consultar las ventanas abiertas.",
+                )
+            titles: list[str] = []
+            seen: set[str] = set()
+            for win in backend.list_visible_windows():
+                title = win.title.strip()
+                if not title:
+                    continue
+                key = title.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    titles.append(title)
+                if len(titles) >= 5:
+                    break
+            if not titles:
+                return OSActionResult(
+                    ok=True,
+                    message="No hay ventanas visibles abiertas.",
+                    data={"kind": "windows", "windows": []},
+                )
+            return OSActionResult(
+                ok=True,
+                message=f"Tienes abiertas: {', '.join(titles)}.",
+                data={"kind": "windows", "windows": titles},
+            )
+
+        return OSActionResult(
+            ok=False,
+            message=f"Tipo de información del sistema no soportado: {kind}",
+        )
+
+    def _clipboard_read(self) -> OSActionResult:
+        raw_text = self._clipboard_read_fn()
+        cleaned = (raw_text or "").strip()
+        if not cleaned:
+            return OSActionResult(
+                ok=True,
+                message="El portapapeles está vacío.",
+                data={"text": "", "empty": True, "truncated": False},
+            )
+
+        truncated = len(cleaned) > MAX_CLIPBOARD_CHARS
+        preview = cleaned[:MAX_CLIPBOARD_CHARS]
+        return OSActionResult(
+            ok=True,
+            message=preview,
+            data={"text": preview, "empty": False, "truncated": truncated},
+        )
+
+    def _scroll_page(self, *, direction: str = "down", amount: Any = 3) -> OSActionResult:
+        norm_dir = (direction or "down").strip().lower()
+        if norm_dir not in ALLOWED_SCROLL_DIRECTIONS:
+            return OSActionResult(
+                ok=False,
+                message=f"Dirección de scroll no soportada: {direction}",
+            )
+
+        if norm_dir == "top":
+            res = self._press_hotkey("ctrl+home")
+            return OSActionResult(
+                ok=res.ok,
+                message="Yendo al inicio de la página." if res.ok else res.message,
+                data={"direction": "top", **dict(res.data)},
+            )
+        if norm_dir == "bottom":
+            res = self._press_hotkey("ctrl+end")
+            return OSActionResult(
+                ok=res.ok,
+                message="Yendo al final de la página." if res.ok else res.message,
+                data={"direction": "bottom", **dict(res.data)},
+            )
+
+        if amount is None:
+            notches = 3
+        elif isinstance(amount, bool):
+            return OSActionResult(ok=False, message="Cantidad de scroll inválida.")
+        else:
+            try:
+                notches = max(
+                    MIN_SCROLL_AMOUNT,
+                    min(MAX_SCROLL_AMOUNT, int(round(float(amount)))),
+                )
+            except (TypeError, ValueError):
+                return OSActionResult(ok=False, message="Cantidad de scroll inválida.")
+
+        send_fn = self._resolve_send_input()
+        if send_fn is None:
+            return OSActionResult(ok=False, message="SendInput no disponible para scroll.")
+
+        wheel_delta = WHEEL_DELTA * notches if norm_dir == "up" else -WHEEL_DELTA * notches
+        inputs = build_mouse_wheel_inputs(wheel_delta)
+        sent = int(send_fn(len(inputs), inputs, ctypes.sizeof(INPUT)))
+        if sent != len(inputs):
+            return OSActionResult(
+                ok=False,
+                message=f"No se pudo enviar el scroll hacia {norm_dir}.",
+                data={"direction": norm_dir, "amount": notches, "wheel_delta": wheel_delta},
+            )
+
+        verb = "Subiendo" if norm_dir == "up" else "Bajando"
+        return OSActionResult(
+            ok=True,
+            message=f"{verb} la página ({notches}).",
+            data={"direction": norm_dir, "amount": notches, "wheel_delta": wheel_delta},
+        )
+
+    @staticmethod
+    def _describe_macro_step(step_tool: str, step_args: Mapping[str, Any]) -> str:
+        if step_tool == "open_app":
+            return f"abrir {step_args.get('app_name', 'app')}"
+        if step_tool == "set_brightness" and "level_percent" in step_args:
+            return f"brillo al {step_args['level_percent']}%"
+        if step_tool == "web_search":
+            return f"buscar '{step_args.get('query', '')}' en {step_args.get('engine', 'google')}"
+        if step_tool == "window_action" and step_args.get("action") == "minimize_all":
+            return "minimizar todas las ventanas"
+        return step_tool
+
+    def _run_macro(self, macro: str) -> OSActionResult:
+        raw = macro.strip()
+        norm_macro = normalize_app_name(raw).replace(" ", "_")
+        steps = self._macros.get(norm_macro)
+        if not steps:
+            return OSActionResult(ok=False, message=f"Macro desconocida: {raw or macro}")
+
+        executed: list[str] = []
+        failed: list[str] = []
+        for step_tool, step_args in steps:
+            desc = self._describe_macro_step(step_tool, step_args)
+            if step_tool in _DISALLOWED_MACRO_TOOLS:
+                failed.append(desc)
+                continue
+            res = self.execute_tool(step_tool, step_args)
+            if res.ok:
+                executed.append(desc)
+            else:
+                failed.append(desc)
+
+        if not executed:
+            return OSActionResult(
+                ok=False,
+                message=f"No se pudo ejecutar la macro {norm_macro}: {', '.join(failed)}.",
+                data={"macro": norm_macro, "executed": executed, "failed": failed},
+            )
+
+        summary = f"Macro {norm_macro} ejecutada: {', '.join(executed)}."
+        if failed:
+            summary = f"{summary[:-1]} (omitido: {', '.join(failed)})."
+        return OSActionResult(
+            ok=True,
+            message=summary,
+            data={"macro": norm_macro, "executed": executed, "failed": failed},
+        )

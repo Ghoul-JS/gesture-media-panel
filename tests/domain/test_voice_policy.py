@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import pytest
 
+from gesture_media_panel.domain import (
+    VALID_TTS_VOICES,
+    VALID_WAKE_WORD_MODES,
+    extract_numbana_wake_command,
+)
 from gesture_media_panel.domain.models import (
     AppConfig,
     GestureType,
@@ -25,21 +30,30 @@ from gesture_media_panel.domain.voice_models import (
 from gesture_media_panel.domain.voice_policy import TOOL_RISK_REGISTRY, RiskPolicyEngine
 
 
-def _make_call(tool_name: str, risk: ActionRisk = ActionRisk.SAFE) -> ToolCall:
+def _make_call(
+    tool_name: str,
+    risk: ActionRisk = ActionRisk.SAFE,
+    *,
+    args: dict[str, object] | None = None,
+) -> ToolCall:
     return ToolCall(
         tool_name=tool_name,
-        args={"target_app": "master"},
+        args=args if args is not None else {"target_app": "master"},
         risk=risk,
         summary=f"Run {tool_name}",
     )
 
 
-def _make_plan(*calls: ToolCall, transcript: str = "test") -> ActionPlan:
+def _make_plan(
+    *calls: ToolCall,
+    transcript: str = "test",
+    spoken_response: str = "ok",
+) -> ActionPlan:
     return ActionPlan(
         source="llm_planner",
         transcript=transcript,
         calls=tuple(calls),
-        spoken_response="ok",
+        spoken_response=spoken_response,
     )
 
 
@@ -53,8 +67,19 @@ class TestVoiceConfigAndModels:
         assert app_cfg.voice.llm_provider == "groq"
         assert app_cfg.voice.stt_provider == "auto"
         assert app_cfg.voice.groq_api_key == ""
+        assert app_cfg.voice.spotify_client_id == ""
+        assert app_cfg.voice.spotify_client_secret == ""
         assert app_cfg.voice.groq_stt_model == "whisper-large-v3-turbo"
         assert app_cfg.voice.input_device == "default"
+        assert app_cfg.voice.assistant_name == "Numbana"
+        assert app_cfg.voice.tts_voice == "es-CO-SalomeNeural"
+        assert app_cfg.voice.wake_word_mode == "numbana"
+        assert app_cfg.voice.wake_word_threshold == 0.35
+        assert app_cfg.voice.mic_rms_threshold == 140.0
+        assert app_cfg.voice.mic_gain == 1.8
+        assert "numbana" in VALID_WAKE_WORD_MODES
+        assert "es-CO-SalomeNeural" in VALID_TTS_VOICES
+        assert callable(extract_numbana_wake_command)
 
     @pytest.mark.parametrize(
         "kwargs",
@@ -75,10 +100,27 @@ class TestVoiceConfigAndModels:
             {"stt_provider": "openai"},
             {"stt_provider": ""},
             {"groq_api_key": 12345},
+            {"spotify_client_id": 12345},
+            {"spotify_client_secret": 12345},
             {"groq_stt_model": ""},
             {"groq_stt_model": "   "},
             {"input_device": ""},
             {"input_device": "   "},
+            {"assistant_name": ""},
+            {"assistant_name": "   "},
+            {"tts_voice": ""},
+            {"tts_voice": "   "},
+            {"wake_word_mode": "invalid"},
+            {"wake_word_mode": ""},
+            {"wake_word_threshold": 0.09},
+            {"wake_word_threshold": 0.96},
+            {"wake_word_threshold": True},
+            {"mic_rms_threshold": 19.9},
+            {"mic_rms_threshold": 2000.1},
+            {"mic_rms_threshold": False},
+            {"mic_gain": 0.49},
+            {"mic_gain": 6.01},
+            {"mic_gain": True},
         ],
     )
     def test_voice_config_rejects_out_of_bounds_values(self, kwargs: dict[str, object]) -> None:
@@ -108,9 +150,32 @@ class TestVoiceConfigAndModels:
             silence_timeout_ms=300,
             max_capture_ms=20000,
             confirmation_timeout_ms=3000,
+            assistant_name="  Numbana  ",
+            tts_voice="  es-AR-ElenaNeural  ",
+            wake_word_mode="openwakeword",
+            wake_word_threshold=0.10,
+            mic_rms_threshold=20.0,
+            mic_gain=0.5,
         )
         assert cfg.ducking_level == 0.80
         assert cfg.llm_provider == "none"
+        assert cfg.assistant_name == "Numbana"
+        assert cfg.tts_voice == "es-AR-ElenaNeural"
+        assert cfg.wake_word_mode == "openwakeword"
+        assert cfg.wake_word_threshold == 0.10
+        assert cfg.mic_rms_threshold == 20.0
+        assert cfg.mic_gain == 0.5
+
+        cfg_upper = VoiceConfig(
+            wake_word_mode="off",
+            wake_word_threshold=0.95,
+            mic_rms_threshold=2000.0,
+            mic_gain=6.0,
+        )
+        assert cfg_upper.wake_word_mode == "off"
+        assert cfg_upper.wake_word_threshold == 0.95
+        assert cfg_upper.mic_rms_threshold == 2000.0
+        assert cfg_upper.mic_gain == 6.0
 
     def test_tool_call_args_are_immutable(self) -> None:
         raw_args = {"level_percent": 50}
@@ -161,6 +226,7 @@ class TestRiskPolicyEngineClassification:
             "toggle_mute",
             "set_mute",
             "media_command",
+            "play_media",
             "seek_relative",
             "open_app",
             "web_search",
@@ -169,6 +235,14 @@ class TestRiskPolicyEngineClassification:
             "set_brightness",
             "dictate_text",
             "set_timer",
+            "press_hotkey",
+            "open_url",
+            "open_folder",
+            "take_screenshot",
+            "system_info",
+            "clipboard_read",
+            "scroll_page",
+            "run_macro",
         ],
     )
     def test_safe_tools_classified_as_safe(self, tool_name: str) -> None:
@@ -222,7 +296,42 @@ class TestRiskPolicyEngineClassification:
 class TestRiskPolicyEnginePlanEvaluation:
     def test_empty_plan_fails_closed_to_blocked(self) -> None:
         engine = RiskPolicyEngine()
-        assert engine.evaluate_plan(_make_plan()) is ActionRisk.BLOCKED
+        assert engine.evaluate_plan(_make_plan(spoken_response="")) is ActionRisk.BLOCKED
+        assert engine.evaluate_plan(_make_plan(spoken_response="   ")) is ActionRisk.BLOCKED
+
+    def test_conversational_spoken_response_only_plan_is_safe(self) -> None:
+        engine = RiskPolicyEngine()
+        plan = _make_plan(spoken_response="Hola, soy Numbana. ¿En qué te ayudo?")
+        assert engine.evaluate_plan(plan) is ActionRisk.SAFE
+
+    @pytest.mark.parametrize("keys", ["ctrl+c", "alt+tab", "f11", "ctrl+t"])
+    def test_safe_hotkeys_remain_safe(self, keys: str) -> None:
+        engine = RiskPolicyEngine()
+        plan = _make_plan(_make_call("press_hotkey", ActionRisk.SAFE, args={"keys": keys}))
+        assert engine.evaluate_plan(plan) is ActionRisk.SAFE
+
+    @pytest.mark.parametrize("keys", ["alt+f4", "ALT + F4", "Alt+F4"])
+    def test_alt_f4_hotkey_escalates_to_confirm(self, keys: str) -> None:
+        engine = RiskPolicyEngine()
+        plan = _make_plan(_make_call("press_hotkey", ActionRisk.SAFE, args={"keys": keys}))
+        assert engine.evaluate_plan(plan) is ActionRisk.CONFIRM
+
+    @pytest.mark.parametrize(
+        "keys",
+        ["ctrl+alt+del", "ctrl+alt+delete", "Ctrl + Alt + Delete", "CTRL+ALT+DEL"],
+    )
+    def test_ctrl_alt_del_hotkey_escalates_to_blocked(self, keys: str) -> None:
+        engine = RiskPolicyEngine()
+        plan = _make_plan(_make_call("press_hotkey", ActionRisk.SAFE, args={"keys": keys}))
+        assert engine.evaluate_plan(plan) is ActionRisk.BLOCKED
+
+    def test_mixed_hotkeys_choose_highest_risk(self) -> None:
+        engine = RiskPolicyEngine()
+        plan = _make_plan(
+            _make_call("press_hotkey", ActionRisk.SAFE, args={"keys": "alt+f4"}),
+            _make_call("press_hotkey", ActionRisk.SAFE, args={"keys": "ctrl+alt+del"}),
+        )
+        assert engine.evaluate_plan(plan) is ActionRisk.BLOCKED
 
     def test_all_safe_multi_step_plan_is_safe(self) -> None:
         engine = RiskPolicyEngine()

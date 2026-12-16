@@ -68,6 +68,8 @@ from gesture_media_panel.domain.voice_events import (
     VoiceTranscriptEvent,
 )
 from gesture_media_panel.domain.voice_models import (
+    VALID_TTS_VOICES,
+    VALID_WAKE_WORD_MODES,
     ActionPlan,
     ActionRisk,
     ToolCall,
@@ -81,6 +83,7 @@ from gesture_media_panel.domain.voice_policy import (
 )
 from gesture_media_panel.domain.voice_router import (
     FastIntentRouter,
+    extract_numbana_wake_command,
     extract_target_app,
     normalize_utterance,
     parse_confirmation_reply,
@@ -130,6 +133,8 @@ __all__ = [
     "SystemStatusEvent",
     "TOOL_RISK_REGISTRY",
     "ToolCall",
+    "VALID_TTS_VOICES",
+    "VALID_WAKE_WORD_MODES",
     "VoiceActionEvent",
     "VoiceActionStatus",
     "VoiceConfig",
@@ -146,6 +151,7 @@ __all__ = [
     "default_gesture_map",
     "dist_2d",
     "extract_hand_geometry",
+    "extract_numbana_wake_command",
     "extract_target_app",
     "finger_extension_ratios",
     "normalize_utterance",

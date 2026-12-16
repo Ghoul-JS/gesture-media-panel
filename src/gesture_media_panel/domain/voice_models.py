@@ -11,6 +11,15 @@ from typing import Any, Literal
 VALID_WHISPER_MODELS: frozenset[str] = frozenset({"tiny", "base", "small", "medium"})
 VALID_STT_PROVIDERS: frozenset[str] = frozenset({"auto", "groq", "local"})
 VALID_LLM_PROVIDERS: frozenset[str] = frozenset({"groq", "gemini", "openrouter", "ollama", "none"})
+VALID_WAKE_WORD_MODES: frozenset[str] = frozenset({"numbana", "openwakeword", "off"})
+VALID_TTS_VOICES: frozenset[str] = frozenset(
+    {
+        "es-CO-SalomeNeural",
+        "es-AR-ElenaNeural",
+        "es-MX-DaliaNeural",
+        "es-ES-ElviraNeural",
+    }
+)
 
 
 class VoiceState(str, Enum):
@@ -50,13 +59,21 @@ class VoiceConfig:
     max_capture_ms: int = 8000
     confirmation_timeout_ms: int = 8000
     llm_provider: str = "groq"
-    llm_model: str = "llama-3.3-70b-versatile"
+    llm_model: str = "openai/gpt-oss-20b"
     llm_base_url: str = "https://api.groq.com/openai/v1"
     tts_enabled: bool = False
     stt_provider: str = "auto"
     groq_api_key: str = ""
     groq_stt_model: str = "whisper-large-v3-turbo"
     input_device: str = "default"
+    assistant_name: str = "Numbana"
+    tts_voice: str = "es-CO-SalomeNeural"
+    wake_word_mode: str = "numbana"
+    wake_word_threshold: float = 0.35
+    mic_rms_threshold: float = 140.0
+    mic_gain: float = 1.8
+    spotify_client_id: str = ""
+    spotify_client_secret: str = ""
 
     def __post_init__(self) -> None:
         if not self.wake_word or not self.wake_word.strip():
@@ -97,6 +114,39 @@ class VoiceConfig:
             raise ValueError("groq_stt_model must be a non-empty string")
         if not isinstance(self.input_device, str) or not self.input_device.strip():
             raise ValueError("input_device must be a non-empty string")
+        if not isinstance(self.assistant_name, str) or not self.assistant_name.strip():
+            raise ValueError("assistant_name must be a non-empty string")
+        object.__setattr__(self, "assistant_name", self.assistant_name.strip())
+        if not isinstance(self.tts_voice, str) or not self.tts_voice.strip():
+            raise ValueError("tts_voice must be a non-empty string")
+        object.__setattr__(self, "tts_voice", self.tts_voice.strip())
+        if self.wake_word_mode not in VALID_WAKE_WORD_MODES:
+            raise ValueError(
+                f"wake_word_mode must be one of {sorted(VALID_WAKE_WORD_MODES)}, "
+                f"got {self.wake_word_mode!r}"
+            )
+        if isinstance(self.wake_word_threshold, bool) or not (
+            0.10 <= self.wake_word_threshold <= 0.95
+        ):
+            raise ValueError("wake_word_threshold must be within [0.10, 0.95]")
+        if isinstance(self.mic_rms_threshold, bool) or not (
+            20.0 <= self.mic_rms_threshold <= 2000.0
+        ):
+            raise ValueError("mic_rms_threshold must be within [20.0, 2000.0]")
+        if isinstance(self.mic_gain, bool) or not (0.5 <= self.mic_gain <= 6.0):
+            raise ValueError("mic_gain must be within [0.5, 6.0]")
+        if not isinstance(self.spotify_client_id, str):
+            raise ValueError(
+                "spotify_client_id must be a string, "
+                f"got {type(self.spotify_client_id).__name__}"
+            )
+        object.__setattr__(self, "spotify_client_id", self.spotify_client_id.strip())
+        if not isinstance(self.spotify_client_secret, str):
+            raise ValueError(
+                "spotify_client_secret must be a string, "
+                f"got {type(self.spotify_client_secret).__name__}"
+            )
+        object.__setattr__(self, "spotify_client_secret", self.spotify_client_secret.strip())
 
 
 @dataclass(frozen=True, slots=True)

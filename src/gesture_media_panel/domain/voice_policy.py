@@ -24,6 +24,7 @@ TOOL_RISK_REGISTRY: Mapping[str, ActionRisk] = MappingProxyType(
         "toggle_mute": ActionRisk.SAFE,
         "set_mute": ActionRisk.SAFE,
         "media_command": ActionRisk.SAFE,
+        "play_media": ActionRisk.SAFE,
         "seek_relative": ActionRisk.SAFE,
         "open_app": ActionRisk.SAFE,
         "web_search": ActionRisk.SAFE,
@@ -32,6 +33,14 @@ TOOL_RISK_REGISTRY: Mapping[str, ActionRisk] = MappingProxyType(
         "set_brightness": ActionRisk.SAFE,
         "dictate_text": ActionRisk.SAFE,
         "set_timer": ActionRisk.SAFE,
+        "press_hotkey": ActionRisk.SAFE,
+        "open_url": ActionRisk.SAFE,
+        "open_folder": ActionRisk.SAFE,
+        "take_screenshot": ActionRisk.SAFE,
+        "system_info": ActionRisk.SAFE,
+        "clipboard_read": ActionRisk.SAFE,
+        "scroll_page": ActionRisk.SAFE,
+        "run_macro": ActionRisk.SAFE,
         # CONFIRM tools (require explicit user confirmation before execution)
         "close_app": ActionRisk.CONFIRM,
         "system_power": ActionRisk.CONFIRM,
@@ -65,13 +74,24 @@ class RiskPolicyEngine:
         return self._registry.get(tool_name, ActionRisk.BLOCKED)
 
     def evaluate_plan(self, plan: ActionPlan) -> ActionRisk:
-        """Return the highest risk across all calls (empty plans fail closed to BLOCKED)."""
+        """Return the highest risk across all calls, allowing spoken-only replies as SAFE."""
         if not plan.calls:
+            if plan.spoken_response.strip():
+                return ActionRisk.SAFE
             return ActionRisk.BLOCKED
 
         highest = ActionRisk.SAFE
         for call in plan.calls:
             canonical_risk = self.classify_tool(call.tool_name)
+            if call.tool_name == "press_hotkey":
+                normalized_keys = str(call.args.get("keys", "")).lower().replace(" ", "")
+                if normalized_keys in {"ctrl+alt+del", "ctrl+alt+delete"}:
+                    canonical_risk = ActionRisk.BLOCKED
+                elif (
+                    normalized_keys == "alt+f4"
+                    and _RISK_SEVERITY[ActionRisk.CONFIRM] > _RISK_SEVERITY[canonical_risk]
+                ):
+                    canonical_risk = ActionRisk.CONFIRM
             effective_risk = (
                 canonical_risk
                 if _RISK_SEVERITY[canonical_risk] >= _RISK_SEVERITY[call.risk]

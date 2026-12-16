@@ -7,6 +7,7 @@ import pytest
 from gesture_media_panel.domain.voice_models import ActionRisk
 from gesture_media_panel.domain.voice_router import (
     FastIntentRouter,
+    extract_numbana_wake_command,
     extract_target_app,
     normalize_utterance,
     parse_confirmation_reply,
@@ -23,6 +24,58 @@ class TestNormalizeUtterance:
 
     def test_empty_or_punctuation_only_returns_empty(self) -> None:
         assert normalize_utterance("   ... ¡! ? ") == ""
+
+
+class TestExtractNumbanaWakeCommand:
+    @pytest.mark.parametrize(
+        ("transcript", "expected_matched", "expected_remainder"),
+        [
+            (
+                "Numbana, abrí Spotify y bajá el volumen al 40",
+                True,
+                "abrí Spotify y bajá el volumen al 40",
+            ),
+            ("Oye Numbana", True, ""),
+            ("Abrí Spotify", False, "Abrí Spotify"),
+            ("¡Hey, Numbana! ¿Qué hora es?", True, "¿Qué hora es?"),
+            ("Ey Numbana: subí el volumen", True, "subí el volumen"),
+            ("Hola Numbana, modo estudio", True, "modo estudio"),
+            ("Che Numbana pausa", True, "pausa"),
+            ("Ok, Numbana - abrí GitHub", True, "abrí GitHub"),
+            ("Buenas Numbana!", True, ""),
+            ("Numvana, abrí descargas", True, "abrí descargas"),
+            ("Nombana silenciá", True, "silenciá"),
+            ("Nambana: captura de pantalla", True, "captura de pantalla"),
+            ("Lumana bajá el brillo", True, "bajá el brillo"),
+            ("Numana, qué fecha es", True, "qué fecha es"),
+            ("Nubana abrí YouTube", True, "abrí YouTube"),
+            ("Nurbana, copiá", True, "copiá"),
+            ("Nimbana modo gaming", True, "modo gaming"),
+            ("Quiero hablar con Numbana", False, "Quiero hablar con Numbana"),
+            ("Oye, abrí Spotify", False, "Oye, abrí Spotify"),
+            ("Oye", False, "Oye"),
+            ("", False, ""),
+            ("   ", False, ""),
+        ],
+    )
+    def test_extracts_wake_word_and_preserves_original_remainder(
+        self,
+        transcript: str,
+        expected_matched: bool,
+        expected_remainder: str,
+    ) -> None:
+        matched, remainder = extract_numbana_wake_command(transcript)
+        assert matched is expected_matched
+        assert remainder == expected_remainder
+
+    def test_supports_custom_assistant_name(self) -> None:
+        assert extract_numbana_wake_command("Che Aria, abrí GitHub", assistant_name="Aria") == (
+            True,
+            "abrí GitHub",
+        )
+        assert extract_numbana_wake_command(
+            "Mi Asistente, pausá Spotify", assistant_name="Mi Asistente"
+        ) == (True, "pausá Spotify")
 
 
 class TestExtractTargetApp:
@@ -52,6 +105,11 @@ class TestParseConfirmationReply:
         [
             "Sí",
             "si",
+            "Sim, Sim.",
+            "sim",
+            "claro",
+            "correcto",
+            "afirmativo",
             "Dale!",
             "confirmo",
             "confirmar",
@@ -59,6 +117,8 @@ class TestParseConfirmationReply:
             "De una",
             "Yes, please",
             "procedé",
+            "hazlo",
+            "hacelo",
         ],
     )
     def test_recognizes_confirmations(self, reply: str) -> None:
@@ -72,6 +132,7 @@ class TestParseConfirmationReply:
             "cancelar eso",
             "Pará!",
             "detené",
+            "detén",
             "stop",
             "cancel",
             "nunca",
@@ -211,6 +272,9 @@ class TestFastIntentRouter:
             ("Ponle play", "master"),
             ("Dale play en Spotify", "spotify.exe"),
             ("Reproducí", "master"),
+            ("reproduce", "master"),
+            ("reproduce spotify", "spotify.exe"),
+            ("reproduce la musica", "master"),
             ("Seguí", "master"),
             ("Continuá", "master"),
             ("reanudar Spotify", "spotify.exe"),
@@ -355,14 +419,14 @@ class TestFastIntentRouter:
         assert call.args == {"app_name": expected_app}
 
     @pytest.mark.parametrize(
-        ("transcript", "expected_app"),
+        ("transcript", "expected_app", "expected_summary"),
         [
-            ("cerrá discord", "discord.exe"),
-            ("cierra opera", "opera.exe"),
-            ("cerrar spotify", "spotify.exe"),
-            ("close chrome", "chrome.exe"),
-            ("Cerrá Chrome", "chrome.exe"),
-            ("cerrar calculadora", "calculadora"),
+            ("cerrá discord", "discord.exe", "Cerrar Discord"),
+            ("cierra opera", "opera.exe", "Cerrar Opera"),
+            ("cerrar spotify", "spotify.exe", "Cerrar Spotify"),
+            ("close chrome", "chrome.exe", "Cerrar Chrome"),
+            ("Cerrá Chrome", "chrome.exe", "Cerrar Chrome"),
+            ("cerrar calculadora", "calculadora", "Cerrar calculadora"),
         ],
     )
     def test_close_app_requires_confirmation(
@@ -370,6 +434,7 @@ class TestFastIntentRouter:
         router: FastIntentRouter,
         transcript: str,
         expected_app: str,
+        expected_summary: str,
     ) -> None:
         plan = router.route(transcript)
         assert plan is not None
@@ -378,6 +443,9 @@ class TestFastIntentRouter:
         assert call.tool_name == "close_app"
         assert call.risk is ActionRisk.CONFIRM
         assert call.args == {"app_name": expected_app}
+        assert call.summary == expected_summary
+        assert ".exe" not in call.summary.lower()
+        assert plan.spoken_response.startswith("¿Confirmas cerrar ")
 
     @pytest.mark.parametrize(
         ("transcript", "expected_query", "expected_engine"),
@@ -549,17 +617,339 @@ class TestFastIntentRouter:
         assert call.tool_name == "system_power"
         assert call.risk is ActionRisk.CONFIRM
         assert call.args == {"action": expected_action}
+        assert plan.spoken_response.startswith("¿Confirmas ")
+
+    @pytest.mark.parametrize(
+        ("transcript", "expected_keys"),
+        [
+            ("copiá", "ctrl+c"),
+            ("copiar", "ctrl+c"),
+            ("copy", "ctrl+c"),
+            ("pegá", "ctrl+v"),
+            ("pegar", "ctrl+v"),
+            ("paste", "ctrl+v"),
+            ("deshacé", "ctrl+z"),
+            ("deshacer", "ctrl+z"),
+            ("undo", "ctrl+z"),
+            ("rehacé", "ctrl+y"),
+            ("rehacer", "ctrl+y"),
+            ("redo", "ctrl+y"),
+            ("nueva pestaña", "ctrl+t"),
+            ("abrí nueva pestaña", "ctrl+t"),
+            ("new tab", "ctrl+t"),
+            ("cerrá pestaña", "ctrl+w"),
+            ("cerrar esta pestaña", "ctrl+w"),
+            ("close tab", "ctrl+w"),
+            ("cambiá de ventana", "alt+tab"),
+            ("siguiente ventana", "alt+tab"),
+            ("next window", "alt+tab"),
+            ("pantalla completa", "f11"),
+            ("fullscreen", "f11"),
+            ("presioná enter", "enter"),
+            ("dale enter", "enter"),
+            ("escape", "escape"),
+        ],
+    )
+    def test_press_hotkey(
+        self,
+        router: FastIntentRouter,
+        transcript: str,
+        expected_keys: str,
+    ) -> None:
+        plan = router.route(transcript)
+        assert plan is not None
+        assert plan.source == "fast_router"
+        assert len(plan.calls) == 1
+        call = plan.calls[0]
+        assert call.tool_name == "press_hotkey"
+        assert call.risk is ActionRisk.SAFE
+        assert call.args == {"keys": expected_keys}
+
+    @pytest.mark.parametrize(
+        ("transcript", "expected_url"),
+        [
+            ("abrí github", "https://github.com"),
+            ("Abrí GitHub", "https://github.com"),
+            ("abrí chatgpt", "https://chatgpt.com"),
+            ("abrí gmail", "https://mail.google.com"),
+            ("abrí whatsapp web", "https://web.whatsapp.com"),
+            ("abrí youtube", "https://www.youtube.com"),
+            ("Abrí YouTube", "https://www.youtube.com"),
+            ("abrí twitch", "https://www.twitch.tv"),
+            ("abrí netflix", "https://www.netflix.com"),
+            ("open github", "https://github.com"),
+        ],
+    )
+    def test_open_url_prioritized_over_open_app(
+        self,
+        router: FastIntentRouter,
+        transcript: str,
+        expected_url: str,
+    ) -> None:
+        plan = router.route(transcript)
+        assert plan is not None
+        assert len(plan.calls) == 1
+        call = plan.calls[0]
+        assert call.tool_name == "open_url"
+        assert call.risk is ActionRisk.SAFE
+        assert call.args == {"url": expected_url}
+
+    @pytest.mark.parametrize(
+        ("transcript", "expected_folder"),
+        [
+            ("abrí descargas", "downloads"),
+            ("abrí la carpeta de descargas", "downloads"),
+            ("abrí documentos", "documents"),
+            ("abrí el escritorio", "desktop"),
+            ("abrí imágenes", "pictures"),
+            ("abrí música", "music"),
+            ("abrí videos", "videos"),
+            ("open downloads", "downloads"),
+        ],
+    )
+    def test_open_folder_prioritized_over_open_app(
+        self,
+        router: FastIntentRouter,
+        transcript: str,
+        expected_folder: str,
+    ) -> None:
+        plan = router.route(transcript)
+        assert plan is not None
+        assert len(plan.calls) == 1
+        call = plan.calls[0]
+        assert call.tool_name == "open_folder"
+        assert call.risk is ActionRisk.SAFE
+        assert call.args == {"folder": expected_folder}
+
+    @pytest.mark.parametrize(
+        "transcript",
+        [
+            "sacá una captura",
+            "saca una captura",
+            "toma una captura de pantalla",
+            "captura de pantalla",
+            "screenshot",
+            "take a screenshot",
+        ],
+    )
+    def test_take_screenshot(
+        self,
+        router: FastIntentRouter,
+        transcript: str,
+    ) -> None:
+        plan = router.route(transcript)
+        assert plan is not None
+        assert len(plan.calls) == 1
+        call = plan.calls[0]
+        assert call.tool_name == "take_screenshot"
+        assert call.risk is ActionRisk.SAFE
+        assert call.args == {"mode": "full"}
+        assert call.summary == "Tomar captura de pantalla"
+
+    @pytest.mark.parametrize(
+        ("transcript", "expected_kind"),
+        [
+            ("Qué hora es", "time"),
+            ("qué hora es?", "time"),
+            ("what time is it", "time"),
+            ("qué fecha es", "date"),
+            ("qué día es hoy", "date"),
+            ("cuánta batería queda", "battery"),
+            ("nivel de batería", "battery"),
+            ("cómo está la cpu", "resources"),
+            ("uso de ram", "resources"),
+            ("estado del sistema", "resources"),
+            ("qué apps están abiertas", "windows"),
+            ("qué ventanas tengo abiertas", "windows"),
+        ],
+    )
+    def test_system_info(
+        self,
+        router: FastIntentRouter,
+        transcript: str,
+        expected_kind: str,
+    ) -> None:
+        plan = router.route(transcript)
+        assert plan is not None
+        assert len(plan.calls) == 1
+        call = plan.calls[0]
+        assert call.tool_name == "system_info"
+        assert call.risk is ActionRisk.SAFE
+        assert call.args == {"kind": expected_kind}
+
+    @pytest.mark.parametrize(
+        "transcript",
+        [
+            "leé el portapapeles",
+            "lee el portapapeles",
+            "muestra el portapapeles",
+            "dime el portapapeles",
+            "qué tengo copiado",
+            "read clipboard",
+        ],
+    )
+    def test_clipboard_read(
+        self,
+        router: FastIntentRouter,
+        transcript: str,
+    ) -> None:
+        plan = router.route(transcript)
+        assert plan is not None
+        assert len(plan.calls) == 1
+        call = plan.calls[0]
+        assert call.tool_name == "clipboard_read"
+        assert call.risk is ActionRisk.SAFE
+        assert call.args == {}
+
+    @pytest.mark.parametrize(
+        ("transcript", "expected_direction"),
+        [
+            ("bajá la página", "down"),
+            ("scroll abajo", "down"),
+            ("scroll down", "down"),
+            ("subí la página", "up"),
+            ("scroll arriba", "up"),
+            ("scroll up", "up"),
+            ("andá arriba de todo", "top"),
+            ("ve al inicio de la página", "top"),
+            ("andá abajo de todo", "bottom"),
+            ("ve al final de la página", "bottom"),
+        ],
+    )
+    def test_scroll_page(
+        self,
+        router: FastIntentRouter,
+        transcript: str,
+        expected_direction: str,
+    ) -> None:
+        plan = router.route(transcript)
+        assert plan is not None
+        assert len(plan.calls) == 1
+        call = plan.calls[0]
+        assert call.tool_name == "scroll_page"
+        assert call.risk is ActionRisk.SAFE
+        assert call.args == {"direction": expected_direction}
+
+    @pytest.mark.parametrize(
+        ("transcript", "expected_macro"),
+        [
+            ("modo estudio", "modo_estudio"),
+            ("activá modo estudio", "modo_estudio"),
+            ("modo gaming", "modo_gaming"),
+            ("poné modo gaming", "modo_gaming"),
+            ("modo descanso", "modo_descanso"),
+            ("study mode", "modo_estudio"),
+        ],
+    )
+    def test_run_macro(
+        self,
+        router: FastIntentRouter,
+        transcript: str,
+        expected_macro: str,
+    ) -> None:
+        plan = router.route(transcript)
+        assert plan is not None
+        assert len(plan.calls) == 1
+        call = plan.calls[0]
+        assert call.tool_name == "run_macro"
+        assert call.risk is ActionRisk.SAFE
+        assert call.args == {"macro": expected_macro}
+
+    @pytest.mark.parametrize(
+        ("transcript", "expected_query", "expected_platform", "expected_autoplay"),
+        [
+            ("busca Megadeth en Spotify", "Megadeth", "spotify", False),
+            ("buscar Megadeth en spotify", "Megadeth", "spotify", False),
+            ("pon Dead Crush de Megadeth en Spotify", "Dead Crush de Megadeth", "spotify", True),
+            ("pone Dead Crush de Megadeth en Spotify", "Dead Crush de Megadeth", "spotify", True),
+            ("ponme Dead Crush de Megadeth en Spotify", "Dead Crush de Megadeth", "spotify", True),
+            (
+                "reproduce Dead Crush de Megadeth en Spotify",
+                "Dead Crush de Megadeth",
+                "spotify",
+                True,
+            ),
+            (
+                "reproducir Dead Crush de Megadeth en Spotify",
+                "Dead Crush de Megadeth",
+                "spotify",
+                True,
+            ),
+            ("reproduce Dead Crush de Megadeth", "Dead Crush de Megadeth", "spotify", True),
+            ("pon Dead Crush de Megadeth", "Dead Crush de Megadeth", "spotify", True),
+            (
+                "pon Symphony of Destruction en YouTube",
+                "Symphony of Destruction",
+                "youtube",
+                True,
+            ),
+            (
+                "reproduce Symphony of Destruction en YouTube",
+                "Symphony of Destruction",
+                "youtube",
+                True,
+            ),
+        ],
+    )
+    def test_play_media_spotify_and_youtube(
+        self,
+        router: FastIntentRouter,
+        transcript: str,
+        expected_query: str,
+        expected_platform: str,
+        expected_autoplay: bool,
+    ) -> None:
+        plan = router.route(transcript)
+        assert plan is not None
+        assert plan.source == "fast_router"
+        assert len(plan.calls) == 1
+        call = plan.calls[0]
+        assert call.tool_name == "play_media"
+        assert call.risk is ActionRisk.SAFE
+        assert call.args == {
+            "query": expected_query,
+            "platform": expected_platform,
+            "autoplay": expected_autoplay,
+        }
+        if expected_autoplay:
+            assert plan.spoken_response.startswith(f"Reproduciendo {expected_query} en ")
+        else:
+            assert plan.spoken_response == f"Buscando {expected_query} en Spotify."
+
+    @pytest.mark.parametrize(
+        "transcript",
+        [
+            "cancelar",
+            "Cancelá",
+            "cancelar eso",
+            "olvídalo",
+            "nada",
+            "no importa",
+        ],
+    )
+    def test_standalone_cancel_returns_spoken_only_noop_without_tools(
+        self,
+        router: FastIntentRouter,
+        transcript: str,
+    ) -> None:
+        plan = router.route(transcript)
+        assert plan is not None
+        assert plan.source == "fast_router"
+        assert plan.calls == ()
+        assert plan.spoken_response == "Cancelado."
 
     @pytest.mark.parametrize(
         "transcript",
         [
             "",
             "   ",
-            "Qué hora es",
+            "Contame un chiste",
             "Continuá escribiendo el informe",
             "Resumí este documento",
             "Detené la descarga",
             "Abrí Opera, buscá lofi en YouTube y bajá el volumen al 30%",
+            "Abrí GitHub y bajá el volumen al 30",
+            "Copiá y pegá",
             "Pausá Spotify y abrí Discord",
             "Cerrá Chrome y apagá la computadora",
             "Abrí bloc de notas y escribí hola mundo",

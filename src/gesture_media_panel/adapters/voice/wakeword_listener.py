@@ -21,10 +21,12 @@ from typing import Any
 import numpy as np
 
 from gesture_media_panel.adapters.voice.mic_capture import (
+    DEFAULT_PRE_GAIN,
     DEFAULT_SAMPLE_RATE_HZ,
     SoundDeviceLoader,
     _default_sounddevice_loader,
     _normalize_device_spec,
+    apply_pcm16_pre_gain,
     resample_pcm16_mono,
 )
 
@@ -33,8 +35,9 @@ logger = logging.getLogger(__name__)
 WAKEWORD_FRAME_MS: int = 80
 WAKEWORD_FRAME_SAMPLES_16K: int = 1280  # 80 ms @ 16 kHz
 DEFAULT_WAKE_WORD: str = "hey_jarvis"
-DEFAULT_WAKEWORD_THRESHOLD: float = 0.5
-DEFAULT_COOLDOWN_S: float = 2.5
+DEFAULT_WAKEWORD_THRESHOLD: float = 0.35
+DEFAULT_COOLDOWN_S: float = 1.2
+DEFAULT_WAKEWORD_PRE_GAIN: float = DEFAULT_PRE_GAIN
 DEFAULT_WORKER_STARTUP_TIMEOUT_S: float = 30.0
 DEFAULT_WORKER_SHUTDOWN_TIMEOUT_S: float = 2.0
 
@@ -98,11 +101,12 @@ def _build_worker_env() -> dict[str, str]:
     env.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     env["PYTHONUNBUFFERED"] = "1"
 
-    package_root = str(Path(__file__).resolve().parents[3])
-    existing_pythonpath = env.get("PYTHONPATH", "")
-    parts = [p for p in existing_pythonpath.split(os.pathsep) if p]
-    if package_root not in parts:
-        env["PYTHONPATH"] = os.pathsep.join([package_root, *parts]) if parts else package_root
+    if not getattr(sys, "frozen", False):
+        package_root = str(Path(__file__).resolve().parents[3])
+        existing_pythonpath = env.get("PYTHONPATH", "")
+        parts = [p for p in existing_pythonpath.split(os.pathsep) if p]
+        if package_root not in parts:
+            env["PYTHONPATH"] = os.pathsep.join([package_root, *parts]) if parts else package_root
     return env
 
 
@@ -176,8 +180,9 @@ class NullWakeWordListener:
         wake_word: str | None = None,
         threshold: float | None = None,
         device: int | str | None = None,
+        pre_gain: float | None = None,
     ) -> None:
-        _ = (wake_word, threshold, device)
+        _ = (wake_word, threshold, device, pre_gain)
         return None
 
 
@@ -196,6 +201,7 @@ class OpenWakeWordListener:
         wake_word: str = DEFAULT_WAKE_WORD,
         threshold: float = DEFAULT_WAKEWORD_THRESHOLD,
         cooldown_s: float = DEFAULT_COOLDOWN_S,
+        pre_gain: float = DEFAULT_WAKEWORD_PRE_GAIN,
         device: int | str | None = None,
         model_dir: Path | str | None = None,
         sd_loader: SoundDeviceLoader | None = None,
@@ -207,6 +213,7 @@ class OpenWakeWordListener:
         self._wake_word: str = wake_word.strip().lower().replace(" ", "_") or DEFAULT_WAKE_WORD
         self._threshold: float = max(0.0, min(1.0, float(threshold)))
         self._cooldown_s: float = max(0.0, float(cooldown_s))
+        self._pre_gain: float = max(0.5, min(6.0, float(pre_gain)))
         self._device: int | str | None = _normalize_device_spec(device)
         self._model_dir: Path = resolve_wakeword_model_dir(model_dir)
         self._sd_loader: SoundDeviceLoader = sd_loader or _default_sounddevice_loader
@@ -274,6 +281,11 @@ class OpenWakeWordListener:
     def threshold(self) -> float:
         with self._lock:
             return self._threshold
+
+    @property
+    def pre_gain(self) -> float:
+        with self._lock:
+            return self._pre_gain
 
     @property
     def device(self) -> int | str | None:
@@ -430,10 +442,12 @@ class OpenWakeWordListener:
         wake_word: Any = _UNSET,
         threshold: Any = _UNSET,
         device: Any = _UNSET,
+        pre_gain: Any = _UNSET,
     ) -> None:
-        """Update wake word, threshold, and/or audio input device (restarting if needed)."""
+        """Update wake word, threshold, pre-gain, and/or audio input device."""
         needs_restart = False
         threshold_changed = False
+        pre_gain_changed = False
         with self._lock:
             was_running = self.is_running
             callback = self._on_detected
@@ -450,6 +464,12 @@ class OpenWakeWordListener:
                     self._threshold = new_threshold
                     threshold_changed = True
 
+            if pre_gain is not _UNSET and pre_gain is not None:
+                new_pre_gain = max(0.5, min(6.0, float(pre_gain)))
+                if abs(new_pre_gain - self._pre_gain) >= 1e-4:
+                    self._pre_gain = new_pre_gain
+                    pre_gain_changed = True
+
             if device is not _UNSET:
                 normalized_dev = _normalize_device_spec(device)
                 if normalized_dev != self._device:
@@ -457,12 +477,16 @@ class OpenWakeWordListener:
                     needs_restart = True
 
             current_threshold = self._threshold
+            current_pre_gain = self._pre_gain
 
         if was_running and needs_restart and callback is not None:
             self.stop()
             self.start(callback)
-        elif was_running and threshold_changed and self._use_subprocess:
-            self._send_worker_command({"type": "threshold", "threshold": current_threshold})
+        elif was_running and self._use_subprocess:
+            if threshold_changed:
+                self._send_worker_command({"type": "threshold", "threshold": current_threshold})
+            if pre_gain_changed:
+                self._send_worker_command({"type": "pre_gain", "pre_gain": current_pre_gain})
 
     # ------------------------------------------------------------------
     # Isolated subprocess worker lifecycle & IPC
@@ -569,10 +593,7 @@ class OpenWakeWordListener:
                 return False
 
             device_arg = "default" if self._device is None else str(self._device)
-            cmd = [
-                sys.executable,
-                "-m",
-                "gesture_media_panel.adapters.voice.wakeword_worker",
+            worker_args = [
                 "--wake-word",
                 self._wake_word,
                 "--model-dir",
@@ -581,9 +602,20 @@ class OpenWakeWordListener:
                 str(self._threshold),
                 "--cooldown",
                 str(self._cooldown_s),
+                "--pre-gain",
+                str(self._pre_gain),
                 "--device",
                 device_arg,
             ]
+            if getattr(sys, "frozen", False):
+                cmd = [sys.executable, "--worker-wakeword", *worker_args]
+            else:
+                cmd = [
+                    sys.executable,
+                    "-m",
+                    "gesture_media_panel.adapters.voice.wakeword_worker",
+                    *worker_args,
+                ]
             popen_kwargs: dict[str, Any] = {
                 "stdin": subprocess.PIPE,
                 "stdout": subprocess.PIPE,
@@ -857,6 +889,9 @@ class OpenWakeWordListener:
             if capture_rate_hz != DEFAULT_SAMPLE_RATE_HZ
             else raw_pcm16
         )
+        with self._lock:
+            pre_gain = self._pre_gain
+        pcm_16k = apply_pcm16_pre_gain(pcm_16k, pre_gain)
         sample_count = len(pcm_16k) // 2
         if sample_count == 0:
             return
@@ -903,6 +938,7 @@ def create_wakeword_listener(
     wake_word: str = DEFAULT_WAKE_WORD,
     threshold: float = DEFAULT_WAKEWORD_THRESHOLD,
     cooldown_s: float = DEFAULT_COOLDOWN_S,
+    pre_gain: float = DEFAULT_WAKEWORD_PRE_GAIN,
     device: int | str | None = None,
     model_dir: Path | str | None = None,
     sd_loader: SoundDeviceLoader | None = None,
@@ -914,6 +950,7 @@ def create_wakeword_listener(
         wake_word=wake_word,
         threshold=threshold,
         cooldown_s=cooldown_s,
+        pre_gain=pre_gain,
         device=device,
         model_dir=model_dir,
         sd_loader=sd_loader,

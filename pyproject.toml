@@ -32,6 +32,10 @@ voice = [
     "sounddevice>=0.5.0",
     "faster-whisper>=1.1.0",
     "openwakeword>=0.6.0",
+    "edge-tts>=7.0.0",
+]
+desktop = [
+    "PySide6>=6.8.0",
 ]
 dev = [
     "pytest",
@@ -42,6 +46,7 @@ dev = [
 
 [project.scripts]
 gesture-media-panel = "gesture_media_panel.main:main"
+numbana = "gesture_media_panel.__main__:main_bubble"
 
 [tool.setuptools.packages.find]
 where = ["src"]

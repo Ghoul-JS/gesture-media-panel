@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import inspect
 import json
 import logging
 import math
@@ -38,12 +39,15 @@ os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 logger = logging.getLogger("gesture_media_panel.adapters.voice.stt_worker")
 
 TARGET_SAMPLE_RATE_HZ: int = 16_000
-DEFAULT_WHISPER_BEAM_SIZE: int = 3
+DEFAULT_WHISPER_BEAM_SIZE: int = 1
+DEFAULT_WHISPER_MAX_NEW_TOKENS: int = 64
+DEFAULT_WHISPER_NO_SPEECH_THRESHOLD: float = 0.6
 DEFAULT_WHISPER_INITIAL_PROMPT: str = (
-    "Comandos de voz en español para controlar Windows: subir volumen, bajar volumen, "
-    "poner el volumen al 40%, silenciar, desmutear, pausar, reproducir, siguiente canción, "
-    "canción anterior, adelantar 30 segundos, atrasar 15 segundos, Spotify, YouTube, Opera, "
-    "Chrome, Edge, Discord, VLC."
+    "Numbana, oye Numbana, comandos de voz en español para controlar Windows: subir volumen, "
+    "bajar volumen, poner el volumen al 40%, silenciar, desmutear, pausar, reproducir, "
+    "siguiente canción, canción anterior, adelantar 30 segundos, atrasar 15 segundos, "
+    "Spotify, YouTube, Opera, Chrome, Edge, Discord, VLC, GitHub, ChatGPT, Descargas, "
+    "captura de pantalla, brillo, batería, modo estudio."
 )
 
 
@@ -160,6 +164,41 @@ def load_whisper_model(
         )
 
 
+def build_whisper_transcribe_kwargs(
+    model: Any,
+    *,
+    language: str,
+    beam_size: int = DEFAULT_WHISPER_BEAM_SIZE,
+    initial_prompt: str | None = None,
+) -> dict[str, Any]:
+    """Build fast CPU transcribe kwargs, passing optional parameters when supported by ``model``."""
+    effective_prompt = (
+        initial_prompt.strip() if isinstance(initial_prompt, str) and initial_prompt.strip() else ""
+    ) or DEFAULT_WHISPER_INITIAL_PROMPT
+
+    kwargs: dict[str, Any] = {
+        "language": language or None,
+        "beam_size": max(1, int(beam_size)),
+        "initial_prompt": effective_prompt,
+        "vad_filter": True,
+        "condition_on_previous_text": False,
+    }
+    optional_fast_kwargs: dict[str, Any] = {
+        "without_timestamps": True,
+        "no_speech_threshold": DEFAULT_WHISPER_NO_SPEECH_THRESHOLD,
+        "max_new_tokens": DEFAULT_WHISPER_MAX_NEW_TOKENS,
+    }
+    try:
+        params = inspect.signature(model.transcribe).parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        for key, value in optional_fast_kwargs.items():
+            if accepts_var_kw or key in params:
+                kwargs[key] = value
+    except (TypeError, ValueError):
+        kwargs.update(optional_fast_kwargs)
+    return kwargs
+
+
 def transcribe_pcm16_with_model(
     model: Any,
     pcm16_audio: bytes,
@@ -185,18 +224,13 @@ def transcribe_pcm16_with_model(
         audio_f32 = _resample_to_16k(audio_f32, sample_rate_hz)
     audio_f32 = _normalize_audio_f32(audio_f32)
 
-    effective_prompt = (
-        initial_prompt.strip() if isinstance(initial_prompt, str) and initial_prompt.strip() else ""
-    ) or DEFAULT_WHISPER_INITIAL_PROMPT
-
-    segments_iter, info = model.transcribe(
-        audio_f32,
-        language=language or None,
-        beam_size=max(1, int(beam_size)),
-        initial_prompt=effective_prompt,
-        vad_filter=True,
-        condition_on_previous_text=False,
+    transcribe_kwargs = build_whisper_transcribe_kwargs(
+        model,
+        language=language,
+        beam_size=beam_size,
+        initial_prompt=initial_prompt,
     )
+    segments_iter, info = model.transcribe(audio_f32, **transcribe_kwargs)
 
     texts: list[str] = []
     probs: list[float] = []
@@ -249,7 +283,12 @@ def handle_request(model: Any, request: Any) -> tuple[dict[str, Any] | None, boo
             raw_language = request.get("language", "es")
             language = "" if raw_language is None else str(raw_language)
             req_prompt = request.get("initial_prompt")
-            req_beam_size = int(request.get("beam_size", DEFAULT_WHISPER_BEAM_SIZE))
+            raw_beam_size = request.get("beam_size")
+            req_beam_size = (
+                max(1, int(raw_beam_size))
+                if raw_beam_size is not None
+                else DEFAULT_WHISPER_BEAM_SIZE
+            )
             result = transcribe_pcm16_with_model(
                 model,
                 pcm16_bytes,

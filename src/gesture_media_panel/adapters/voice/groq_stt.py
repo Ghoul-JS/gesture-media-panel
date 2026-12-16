@@ -23,8 +23,10 @@ logger = logging.getLogger(__name__)
 
 GROQ_TRANSCRIPTIONS_URL: str = "https://api.groq.com/openai/v1/audio/transcriptions"
 DEFAULT_GROQ_STT_MODEL: str = "whisper-large-v3-turbo"
+FALLBACK_GROQ_STT_MODEL: str = "whisper-large-v3"
 DEFAULT_GROQ_TIMEOUT_S: float = 8.0
 DEFAULT_GROQ_FALLBACK_CONFIDENCE: float = 0.92
+DEFAULT_GROQ_RATE_LIMIT_COOLDOWN_S: float = 60.0
 GROQ_USER_AGENT: str = "gesture-media-panel/0.1"
 TARGET_SAMPLE_RATE_HZ: int = 16_000
 VALID_STT_PROVIDERS: frozenset[str] = frozenset({"auto", "groq", "local"})
@@ -113,6 +115,31 @@ def _extract_groq_confidence(payload: dict[str, Any], text: str) -> float:
     return DEFAULT_GROQ_FALLBACK_CONFIDENCE
 
 
+def _parse_retry_after_seconds(
+    headers: Any,
+    *,
+    default_s: float = DEFAULT_GROQ_RATE_LIMIT_COOLDOWN_S,
+) -> float:
+    """Parse HTTP ``Retry-After`` seconds header, falling back cleanly to ``default_s``."""
+    if headers is None:
+        return default_s
+    raw_value: Any = None
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        raw_value = getter("Retry-After")
+        if raw_value is None:
+            raw_value = getter("retry-after")
+    if raw_value is None:
+        return default_s
+    try:
+        parsed = float(str(raw_value).strip())
+    except (TypeError, ValueError):
+        return default_s
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return default_s
+    return min(3600.0, parsed)
+
+
 class GroqWhisperSTT:
     """Cloud SpeechToTextPort backed by Groq's OpenAI-compatible Whisper endpoint."""
 
@@ -125,6 +152,7 @@ class GroqWhisperSTT:
         opener_fn: OpenerFn | None = None,
         *,
         raise_on_error: bool = True,
+        clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self._api_key = str(api_key or "").strip()
         self._model = str(model or DEFAULT_GROQ_STT_MODEL).strip() or DEFAULT_GROQ_STT_MODEL
@@ -132,12 +160,23 @@ class GroqWhisperSTT:
         self._initial_prompt = initial_prompt
         self._opener_fn = opener_fn
         self._raise_on_error = bool(raise_on_error)
+        self._clock_fn: Callable[[], float] = clock_fn or time.monotonic
+        self._rate_limited_until: dict[str, float] = {}
         self._lock = threading.RLock()
 
     def _resolve_api_key(self) -> str:
         with self._lock:
             configured = self._api_key
         return configured or os.environ.get("GROQ_API_KEY", "").strip()
+
+    def _candidate_models_locked(self) -> tuple[str, ...]:
+        if self._model != FALLBACK_GROQ_STT_MODEL:
+            return (self._model, FALLBACK_GROQ_STT_MODEL)
+        return (self._model,)
+
+    def _is_model_rate_limited_locked(self, model_name: str, now_mono: float) -> bool:
+        limited_until = self._rate_limited_until.get(model_name, 0.0)
+        return limited_until > 0.0 and now_mono < limited_until
 
     @property
     def model(self) -> str:
@@ -146,7 +185,14 @@ class GroqWhisperSTT:
 
     @property
     def is_available(self) -> bool:
-        return bool(self._resolve_api_key())
+        if not self._resolve_api_key():
+            return False
+        now_mono = self._clock_fn()
+        with self._lock:
+            return any(
+                not self._is_model_rate_limited_locked(model_name, now_mono)
+                for model_name in self._candidate_models_locked()
+            )
 
     @property
     def is_loaded(self) -> bool:
@@ -174,7 +220,10 @@ class GroqWhisperSTT:
         """Hot-update Groq API credentials, model name, or initial prompt."""
         with self._lock:
             if api_key is not None:
-                self._api_key = str(api_key).strip()
+                cleaned_key = str(api_key).strip()
+                if cleaned_key != self._api_key:
+                    self._rate_limited_until.clear()
+                self._api_key = cleaned_key
             if model is not None:
                 cleaned_model = str(model).strip()
                 if cleaned_model:
@@ -213,94 +262,146 @@ class GroqWhisperSTT:
                 latency_ms=(time.perf_counter() - started_at) * 1000.0,
             )
 
+        now_mono = self._clock_fn()
         with self._lock:
-            model = self._model
+            candidate_models = self._candidate_models_locked()
+            available_models = [
+                model_name
+                for model_name in candidate_models
+                if not self._is_model_rate_limited_locked(model_name, now_mono)
+            ]
+            if not available_models:
+                remaining_s = min(
+                    max(0.0, self._rate_limited_until.get(model_name, 0.0) - now_mono)
+                    for model_name in candidate_models
+                )
+            else:
+                remaining_s = 0.0
             prompt = self._initial_prompt
             timeout_s = self._timeout_s
             opener = self._opener_fn or urllib.request.urlopen
 
+        if not available_models:
+            err = GroqSTTError(f"Groq STT rate limited; retry after {remaining_s:.1f}s.")
+            if should_raise:
+                raise err
+            return TranscriptionResult(
+                text="",
+                language=language,
+                confidence=0.0,
+                latency_ms=(time.perf_counter() - started_at) * 1000.0,
+            )
+
         wav_bytes = _pcm16_to_wav_bytes(pcm16_audio, sample_rate_hz=sample_rate_hz)
-        fields: list[tuple[str, str]] = [("model", model)]
-        if language:
-            fields.append(("language", language))
-        if prompt:
-            fields.append(("prompt", prompt))
-        fields.append(("response_format", "verbose_json"))
-        fields.append(("temperature", "0"))
+        payload: dict[str, Any] | None = None
 
-        body, content_type = _build_multipart_form_data(
-            fields,
-            file_field_name="file",
-            filename="audio.wav",
-            file_content_type="audio/wav",
-            file_bytes=wav_bytes,
-        )
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": content_type,
-            "User-Agent": GROQ_USER_AGENT,
-            "Accept": "application/json",
-        }
-        request = urllib.request.Request(
-            GROQ_TRANSCRIPTIONS_URL,
-            data=body,
-            headers=headers,
-            method="POST",
-        )
+        for idx, active_model in enumerate(available_models):
+            fields: list[tuple[str, str]] = [("model", active_model)]
+            if language:
+                fields.append(("language", language))
+            if prompt:
+                fields.append(("prompt", prompt))
+            fields.append(("response_format", "verbose_json"))
+            fields.append(("temperature", "0"))
 
-        try:
-            raw_resp = opener(request, timeout=timeout_s)
-            if hasattr(raw_resp, "__enter__"):
-                with raw_resp as resp:
-                    raw_body = resp.read()
-            else:
-                try:
-                    raw_body = raw_resp.read()
-                finally:
-                    close_fn = getattr(raw_resp, "close", None)
-                    if callable(close_fn):
-                        close_fn()
+            body, content_type = _build_multipart_form_data(
+                fields,
+                file_field_name="file",
+                filename="audio.wav",
+                file_content_type="audio/wav",
+                file_bytes=wav_bytes,
+            )
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": content_type,
+                "User-Agent": GROQ_USER_AGENT,
+                "Accept": "application/json",
+            }
+            request = urllib.request.Request(
+                GROQ_TRANSCRIPTIONS_URL,
+                data=body,
+                headers=headers,
+                method="POST",
+            )
 
-            decoded = raw_body.decode("utf-8") if isinstance(raw_body, bytes) else str(raw_body)
-            payload = json.loads(decoded)
-            if not isinstance(payload, dict):
-                raise ValueError("Groq STT response must be a JSON object.")
-        except urllib.error.HTTPError as exc:
-            detail = ""
             try:
-                err_bytes = exc.read()
-                detail = (
-                    err_bytes.decode("utf-8", errors="replace").strip()[:300]
-                    if isinstance(err_bytes, bytes)
-                    else str(err_bytes)[:300]
+                raw_resp = opener(request, timeout=timeout_s)
+                if hasattr(raw_resp, "__enter__"):
+                    with raw_resp as resp:
+                        raw_body = resp.read()
+                else:
+                    try:
+                        raw_body = raw_resp.read()
+                    finally:
+                        close_fn = getattr(raw_resp, "close", None)
+                        if callable(close_fn):
+                            close_fn()
+
+                decoded = (
+                    raw_body.decode("utf-8") if isinstance(raw_body, bytes) else str(raw_body)
                 )
-            except Exception:
-                detail = str(exc.reason or "")
-            err = GroqSTTError(f"Groq STT HTTP {exc.code}: {detail}")
-            if should_raise:
-                raise err from exc
-            logger.warning("%s", err)
-            return TranscriptionResult(
-                text="",
-                language=language,
-                confidence=0.0,
-                latency_ms=(time.perf_counter() - started_at) * 1000.0,
-            )
-        except Exception as exc:
-            err = (
-                exc
-                if isinstance(exc, GroqSTTError)
-                else GroqSTTError(f"Groq STT request failed: {exc}")
-            )
-            if should_raise:
-                raise err from exc
-            logger.warning("%s", err)
-            return TranscriptionResult(
-                text="",
-                language=language,
-                confidence=0.0,
-                latency_ms=(time.perf_counter() - started_at) * 1000.0,
-            )
+                parsed_payload = json.loads(decoded)
+                if not isinstance(parsed_payload, dict):
+                    raise ValueError("Groq STT response must be a JSON object.")
+                payload = parsed_payload
+                break
+            except urllib.error.HTTPError as exc:
+                detail = ""
+                try:
+                    err_bytes = exc.read()
+                    detail = (
+                        err_bytes.decode("utf-8", errors="replace").strip()[:300]
+                        if isinstance(err_bytes, bytes)
+                        else str(err_bytes)[:300]
+                    )
+                except Exception:
+                    detail = str(exc.reason or "")
+                if exc.code == 429:
+                    retry_after_s = _parse_retry_after_seconds(getattr(exc, "headers", None))
+                    with self._lock:
+                        self._rate_limited_until[active_model] = self._clock_fn() + retry_after_s
+                    if idx + 1 < len(available_models):
+                        next_model = available_models[idx + 1]
+                        logger.warning(
+                            "Groq STT model=%s rate limited (HTTP 429, backoff %.1fs); "
+                            "trying fallback model=%s.",
+                            active_model,
+                            retry_after_s,
+                            next_model,
+                        )
+                        continue
+                    logger.warning(
+                        "Groq STT model=%s rate limited (HTTP 429); backing off for %.1fs.",
+                        active_model,
+                        retry_after_s,
+                    )
+                err = GroqSTTError(f"Groq STT HTTP {exc.code}: {detail}")
+                if should_raise:
+                    raise err from exc
+                logger.warning("%s", err)
+                return TranscriptionResult(
+                    text="",
+                    language=language,
+                    confidence=0.0,
+                    latency_ms=(time.perf_counter() - started_at) * 1000.0,
+                )
+            except Exception as exc:
+                err = (
+                    exc
+                    if isinstance(exc, GroqSTTError)
+                    else GroqSTTError(f"Groq STT request failed: {exc}")
+                )
+                if should_raise:
+                    raise err from exc
+                logger.warning("%s", err)
+                return TranscriptionResult(
+                    text="",
+                    language=language,
+                    confidence=0.0,
+                    latency_ms=(time.perf_counter() - started_at) * 1000.0,
+                )
+
+        assert payload is not None
 
         text = str(payload.get("text", "")).strip()
         detected_lang = str(payload.get("language") or language)

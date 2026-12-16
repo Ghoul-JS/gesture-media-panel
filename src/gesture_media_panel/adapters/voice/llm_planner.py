@@ -8,6 +8,7 @@ import os
 import threading
 import urllib.error
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -17,10 +18,11 @@ from gesture_media_panel.domain.voice_policy import RiskPolicyEngine
 logger = logging.getLogger(__name__)
 
 DEFAULT_LLM_BASE_URL: str = "https://api.groq.com/openai/v1"
-DEFAULT_LLM_MODEL: str = "llama-3.3-70b-versatile"
+DEFAULT_LLM_MODEL: str = "openai/gpt-oss-20b"
 DEFAULT_LLM_PROVIDER: str = "groq"
 DEFAULT_LLM_TIMEOUT_S: float = 6.0
 LLM_USER_AGENT: str = "gesture-media-panel/0.1"
+MAX_HISTORY_MESSAGES: int = 12  # 6 user+assistant turns
 
 _PROVIDER_ENV_KEYS: Mapping[str, str] = {
     "groq": "GROQ_API_KEY",
@@ -31,14 +33,26 @@ _PROVIDER_ENV_KEYS: Mapping[str, str] = {
 OpenerFn = Callable[..., Any]
 
 SYSTEM_PROMPT: str = (
-    "Sos un planificador de acciones para un asistente de voz en Windows. "
-    "Invocá herramientas SOLO cuando el usuario exprese una intención clara de controlar "
-    "su PC, ventanas, apps, brillo, temporizador, búsqueda web, dictado o multimedia. "
-    "Si el pedido contiene varios pasos, invocá todas las herramientas necesarias en el orden "
-    "correcto. Si la frase es conversación general, ambigua o no corresponde a ninguna "
-    "herramienta disponible, NO invoques ninguna herramienta. "
-    "Cuando invoques herramientas, incluí una respuesta breve y natural en español en el "
-    "campo content (spoken_response)."
+    "Eres Numbana, una asistente personal de voz femenina en Windows: cálida, amigable, "
+    "práctica y siempre concisa. Responde siempre en español colombiano/neutro natural usando "
+    "tuteo (tú: dime, tienes, listo, con gusto; nunca uses voseo como decime, tenés, sos o "
+    "confirmás), con un máximo de 1 o 2 oraciones breves pensadas para ser leídas en voz alta "
+    "(sin listas largas ni markdown). "
+    "Invoca herramientas cuando el usuario quiera controlar su PC, audio, multimedia, "
+    "apps, ventanas, brillo, atajos de teclado, URLs, carpetas, capturas de pantalla, "
+    "información del sistema, portapapeles, scroll, dictado, temporizadores o macros; "
+    "si la solicitud tiene varios pasos, invoca todas las herramientas necesarias en orden "
+    "e incluye una confirmación breve y cálida en el campo content. "
+    "NUNCA uses open_url con open.spotify.com para buscar o reproducir música: usa SIEMPRE "
+    "play_media con platform='spotify' (autoplay=false para buscar y autoplay=true para "
+    "reproducir en Spotify Desktop, o platform='youtube' para reproducir en YouTube). "
+    "En play_media, pasa un query limpio solo con la canción y/o el artista "
+    "(ej. 'Deathcrush Mayhem'), sin palabras de relleno como 'la canción', 'el tema', "
+    "'el video' ni conectores innecesarios como 'de', 'por' o 'by' entre canción y artista. "
+    "Si el usuario dice solo 'cancelar', 'cancela', 'olvídalo', 'nada' o 'no importa' sin una "
+    "acción pendiente, responde brevemente (ej. 'Listo, cancelado.') sin invocar herramientas. "
+    "Si el usuario te saluda, conversa o hace una pregunta general que no requiere herramientas, "
+    "responde directamente en content con calidez y brevedad sin invocar herramientas."
 )
 
 
@@ -143,6 +157,36 @@ OPENAI_TOOLS_SCHEMA: tuple[dict[str, Any], ...] = (
         required=["command"],
     ),
     _tool_def(
+        "play_media",
+        (
+            "Busca o reproduce una canción, artista o video en Spotify Desktop "
+            "(app nativa, nunca navegador) o en YouTube."
+        ),
+        {
+            "query": {
+                "type": "string",
+                "description": (
+                    "Canción y/o artista limpios a buscar o reproducir, sin relleno "
+                    "('la canción', 'el tema', 'el video') ni conectores 'de'/'por'/'by' "
+                    "entre título y artista (ej. 'Deathcrush Mayhem')."
+                ),
+            },
+            "platform": {
+                "type": "string",
+                "enum": ["spotify", "youtube"],
+                "description": "Plataforma destino: 'spotify' o 'youtube'.",
+            },
+            "autoplay": {
+                "type": "boolean",
+                "description": (
+                    "true para reproducir automáticamente el primer resultado; "
+                    "false para abrir solo la búsqueda."
+                ),
+            },
+        },
+        required=["query"],
+    ),
+    _tool_def(
         "seek_relative",
         "Adelanta o retrocede la reproducción actual en segundos.",
         {
@@ -163,7 +207,11 @@ OPENAI_TOOLS_SCHEMA: tuple[dict[str, Any], ...] = (
         {
             "app_name": {
                 "type": "string",
-                "description": "Nombre de la aplicación a abrir.",
+                "description": (
+                    "Nombre natural de la aplicación o juego (sin .exe), "
+                    "ej. 'Spotify', 'League of Legends', 'Steam', 'Discord', "
+                    "'FL Studio', 'VS Code', 'Opera GX'."
+                ),
             },
         },
         required=["app_name"],
@@ -275,6 +323,106 @@ OPENAI_TOOLS_SCHEMA: tuple[dict[str, Any], ...] = (
         },
         required=["action"],
     ),
+    _tool_def(
+        "press_hotkey",
+        (
+            "Presiona un atajo de teclado en la ventana activa "
+            "(ej. ctrl+c, ctrl+v, ctrl+t, alt+tab, f11, enter, escape)."
+        ),
+        {
+            "keys": {
+                "type": "string",
+                "description": (
+                    "Combinación de teclas separadas por '+' (ej. 'ctrl+c', 'alt+tab', 'f11')."
+                ),
+            },
+        },
+        required=["keys"],
+    ),
+    _tool_def(
+        "open_url",
+        "Abre una dirección web (URL https://...) en el navegador predeterminado.",
+        {
+            "url": {
+                "type": "string",
+                "description": "URL completa a abrir (por ejemplo 'https://github.com').",
+            },
+        },
+        required=["url"],
+    ),
+    _tool_def(
+        "open_folder",
+        "Abre una carpeta común del usuario en el Explorador de Windows.",
+        {
+            "folder": {
+                "type": "string",
+                "enum": ["downloads", "documents", "desktop", "pictures", "music", "videos"],
+                "description": "Carpeta del usuario a abrir.",
+            },
+        },
+        required=["folder"],
+    ),
+    _tool_def(
+        "take_screenshot",
+        "Toma una captura de pantalla y la guarda en el equipo.",
+        {
+            "mode": {
+                "type": "string",
+                "enum": ["full"],
+                "description": "Modo de captura de pantalla ('full').",
+            },
+        },
+    ),
+    _tool_def(
+        "system_info",
+        (
+            "Consulta información actual del equipo: hora, fecha, batería, "
+            "CPU/RAM o ventanas abiertas."
+        ),
+        {
+            "kind": {
+                "type": "string",
+                "enum": ["time", "date", "battery", "resources", "windows"],
+                "description": "Tipo de información del sistema a consultar.",
+            },
+        },
+        required=["kind"],
+    ),
+    _tool_def(
+        "clipboard_read",
+        "Lee el contenido de texto actual del portapapeles de Windows.",
+        {},
+    ),
+    _tool_def(
+        "scroll_page",
+        "Desplaza la página o documento activo hacia arriba, abajo, inicio o final.",
+        {
+            "direction": {
+                "type": "string",
+                "enum": ["down", "up", "top", "bottom"],
+                "description": "Dirección de desplazamiento.",
+            },
+            "amount": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20,
+                "description": "Cantidad opcional de pasos de scroll.",
+            },
+        },
+        required=["direction"],
+    ),
+    _tool_def(
+        "run_macro",
+        "Ejecuta una rutina/macro predefinida (modo estudio, modo gaming o modo descanso).",
+        {
+            "macro": {
+                "type": "string",
+                "enum": ["modo_estudio", "modo_gaming", "modo_descanso"],
+                "description": "Nombre de la macro predefinida a activar.",
+            },
+        },
+        required=["macro"],
+    ),
 )
 
 
@@ -301,6 +449,13 @@ def _summarize_tool_call(tool_name: str, args: Mapping[str, Any]) -> str:
         cmd = args.get("command", "PLAY_PAUSE")
         target = args.get("target_app") or "master"
         return f"Comando {cmd} en {target}"
+    if tool_name == "play_media":
+        query = str(args.get("query", "")).strip()
+        platform_raw = str(args.get("platform") or "spotify").strip().lower()
+        platform_label = "YouTube" if platform_raw in {"youtube", "yt"} else "Spotify"
+        autoplay = bool(args.get("autoplay", True))
+        verb = "Reproducir" if autoplay else "Buscar"
+        return f"{verb} '{query}' en {platform_label}"
     if tool_name == "seek_relative":
         delta = args.get("delta_seconds", 0)
         target = args.get("target_app") or "master"
@@ -331,6 +486,22 @@ def _summarize_tool_call(tool_name: str, args: Mapping[str, Any]) -> str:
         return f"Temporizador de {seconds}s ({label})"
     if tool_name == "system_power":
         return f"Energía del sistema: {args.get('action', '')}"
+    if tool_name == "press_hotkey":
+        return f"Atajo de teclado: {args.get('keys', '')}"
+    if tool_name == "open_url":
+        return f"Abrir URL: {args.get('url', '')}"
+    if tool_name == "open_folder":
+        return f"Abrir carpeta: {args.get('folder', '')}"
+    if tool_name == "take_screenshot":
+        return "Tomar captura de pantalla"
+    if tool_name == "system_info":
+        return f"Consultar sistema: {args.get('kind', '')}"
+    if tool_name == "clipboard_read":
+        return "Leer portapapeles"
+    if tool_name == "scroll_page":
+        return f"Desplazar página: {args.get('direction', '')}"
+    if tool_name == "run_macro":
+        return f"Ejecutar macro: {args.get('macro', '')}"
     return f"Ejecutar {tool_name}"
 
 
@@ -371,6 +542,18 @@ class OpenAICompatibleIntentPlanner:
         self._opener_fn = opener_fn
         self._policy = policy or RiskPolicyEngine()
         self._lock = threading.RLock()
+        self._history: deque[dict[str, str]] = deque(maxlen=MAX_HISTORY_MESSAGES)
+
+    def clear_history(self) -> None:
+        """Clear the rolling multi-turn conversation memory."""
+        with self._lock:
+            self._history.clear()
+
+    @property
+    def history(self) -> tuple[dict[str, str], ...]:
+        """Return a read-only snapshot of the current rolling conversation history."""
+        with self._lock:
+            return tuple(dict(entry) for entry in self._history)
 
     def _resolve_api_key(self) -> str:
         with self._lock:
@@ -453,6 +636,7 @@ class OpenAICompatibleIntentPlanner:
             model = self._model
             timeout_s = self._timeout_s
             opener = self._opener_fn or urllib.request.urlopen
+            history_snapshot = [dict(entry) for entry in self._history]
 
         api_key = self._resolve_api_key()
         endpoint = f"{base_url}/chat/completions"
@@ -463,6 +647,7 @@ class OpenAICompatibleIntentPlanner:
             "tools": list(OPENAI_TOOLS_SCHEMA),
             "messages": [
                 {"role": "system", "content": _build_system_prompt(context)},
+                *history_snapshot,
                 {"role": "user", "content": cleaned_transcript},
             ],
         }
@@ -517,7 +702,27 @@ class OpenAICompatibleIntentPlanner:
             logger.warning("LLM planner request failed: %s", exc)
             return None
 
-        return self._parse_response(payload, transcript=transcript)
+        plan = self._parse_response(payload, transcript=transcript)
+        if plan is not None:
+            self._record_turn(cleaned_transcript, plan)
+        return plan
+
+    def _record_turn(self, user_text: str, plan: ActionPlan) -> None:
+        if plan.calls:
+            actions_summary = ", ".join(call.summary for call in plan.calls)
+            spoken = plan.spoken_response.strip()
+            assistant_summary = (
+                f"{spoken} [{actions_summary}]" if spoken else f"[{actions_summary}]"
+            )
+        else:
+            assistant_summary = plan.spoken_response.strip()
+
+        compact_assistant = assistant_summary[:240]
+        if not compact_assistant:
+            return
+        with self._lock:
+            self._history.append({"role": "user", "content": user_text[:240]})
+            self._history.append({"role": "assistant", "content": compact_assistant})
 
     def _parse_response(
         self,
@@ -539,6 +744,14 @@ class OpenAICompatibleIntentPlanner:
 
         raw_tool_calls = message.get("tool_calls")
         if not isinstance(raw_tool_calls, list) or not raw_tool_calls:
+            content = str(message.get("content") or "").strip()
+            if content:
+                return ActionPlan(
+                    source="llm_planner",
+                    transcript=transcript,
+                    calls=(),
+                    spoken_response=content,
+                )
             return None
 
         calls: list[ToolCall] = []
@@ -598,7 +811,7 @@ class OpenAICompatibleIntentPlanner:
         spoken_response = str(message.get("content") or "").strip()
         if not spoken_response:
             if any(call.risk is ActionRisk.CONFIRM for call in calls):
-                spoken_response = "¿Confirmás ejecutar esta acción?"
+                spoken_response = "¿Confirmas ejecutar esta acción?"
             elif any(call.risk is ActionRisk.BLOCKED for call in calls):
                 spoken_response = "Esa acción está bloqueada por seguridad."
             else:

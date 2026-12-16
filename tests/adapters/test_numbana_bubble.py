@@ -1,0 +1,324 @@
+"""Unit tests for the Numbana desktop icon generator and floating bubble helpers/client."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from typing import Any
+from urllib.request import Request
+
+import pytest
+from PIL import Image
+
+from gesture_media_panel.adapters.desktop import (
+    BubbleApiClient,
+    compute_popover_position,
+    ensure_numbana_ico,
+    generate_numbana_icon_image,
+    resolve_orb_visual,
+    run_bubble_ui,
+)
+
+
+class _FakeHttpResponse:
+    """Minimal context-manager HTTP response stub for urllib.request tests."""
+
+    def __init__(self, payload: dict[str, Any], status: int = 200) -> None:
+        self._body = json.dumps(payload).encode("utf-8")
+        self.status = status
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> _FakeHttpResponse:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        return None
+
+
+class _RecordingOpener:
+    """Mock urllib opener that records every Request and returns scripted JSON payloads."""
+
+    def __init__(self, routes: dict[tuple[str, str], dict[str, Any]] | None = None) -> None:
+        self.routes: dict[tuple[str, str], dict[str, Any]] = routes or {}
+        self.calls: list[dict[str, Any]] = []
+
+    def __call__(self, req: Request, timeout: float | None = None) -> _FakeHttpResponse:
+        method = req.get_method().upper()
+        url = req.full_url
+        headers = {k.lower(): v for k, v in req.header_items()}
+        body_raw = req.data.decode("utf-8") if isinstance(req.data, (bytes, bytearray)) else None
+        body_json = json.loads(body_raw) if body_raw else None
+        self.calls.append(
+            {
+                "method": method,
+                "url": url,
+                "headers": headers,
+                "body": body_json,
+                "timeout": timeout,
+            }
+        )
+        # Match by (METHOD, path) suffix
+        for (route_method, route_path), resp_payload in self.routes.items():
+            if route_method.upper() == method and url.endswith(route_path):
+                return _FakeHttpResponse(resp_payload)
+        return _FakeHttpResponse({"ok": True})
+
+
+class TestIconGenerator:
+    """Tests for generate_numbana_icon_image and ensure_numbana_ico."""
+
+    @pytest.mark.parametrize("size", [256, 128, 64, 32, 16])
+    def test_generate_numbana_icon_image_returns_valid_rgba(self, size: int) -> None:
+        img = generate_numbana_icon_image(size=size)
+        assert isinstance(img, Image.Image)
+        assert img.mode == "RGBA"
+        assert img.size == (size, size)
+
+        # Corner outside the circular orb should be transparent
+        corner_alpha = img.getpixel((0, 0))[3]
+        assert corner_alpha == 0
+
+        # Center pixel inside the orb should be opaque
+        center_alpha = img.getpixel((size // 2, size // 2))[3]
+        assert center_alpha == 255
+
+    def test_generate_numbana_icon_image_rejects_non_positive_size(self) -> None:
+        with pytest.raises(ValueError, match="positive"):
+            generate_numbana_icon_image(0)
+        with pytest.raises(ValueError, match="positive"):
+            generate_numbana_icon_image(-16)
+
+    def test_ensure_numbana_ico_writes_valid_multires_ico(self, tmp_path: Path) -> None:
+        target = tmp_path / "nested" / "numbana.ico"
+        written = ensure_numbana_ico(target)
+
+        assert written == target
+        assert written.is_file()
+        raw_bytes = written.read_bytes()
+        assert len(raw_bytes) > 0
+
+        with Image.open(io.BytesIO(raw_bytes)) as ico:
+            assert ico.format == "ICO"
+            sizes = ico.info.get("sizes") or set()
+            assert (256, 256) in sizes
+            assert (64, 64) in sizes
+            assert (32, 32) in sizes
+            assert (16, 16) in sizes
+
+
+class TestResolveOrbVisual:
+    """Tests for pure resolve_orb_visual across every Numbana visual state."""
+
+    @pytest.mark.parametrize(
+        ("status", "expected"),
+        [
+            ({"voice": {"state": "CAPTURING"}}, ("#a855f7", "Escuchando", True)),
+            ({"voice": {"state": "SPEAKING"}}, ("#a855f7", "Hablando", True)),
+            ({"voice": {"state": "AWAITING_CONFIRMATION"}}, ("#f59e0b", "Confirmar", True)),
+            ({"fsm_state": "ACTIVE_SEEK"}, ("#a855f7", "Scrubbing", True)),
+            ({"fsm_state": "ACTIVE_VOLUME"}, ("#06b6d4", "Volumen", True)),
+            ({"fsm_state": "ARMED"}, ("#22c55e", "Gesto armado", False)),
+            ({"voice": {"state": "LISTENING_WAKE"}}, ("#10b981", "Di Numbana", False)),
+            ({"mode": "paused", "fsm_state": "IDLE"}, ("#64748b", "Pausado", False)),
+            ({"fsm_state": "IDLE", "voice": {"state": "IDLE"}}, ("#3b82f6", "Listo", False)),
+            ({}, ("#3b82f6", "Listo", False)),
+        ],
+    )
+    def test_resolve_orb_visual_all_states(
+        self,
+        status: dict[str, Any],
+        expected: tuple[str, str, bool],
+    ) -> None:
+        assert resolve_orb_visual(status) == expected
+
+    def test_voice_capturing_takes_priority_over_gesture_armed(self) -> None:
+        status = {
+            "mode": "both",
+            "fsm_state": "ARMED",
+            "voice": {"state": "CAPTURING"},
+        }
+        assert resolve_orb_visual(status) == ("#a855f7", "Escuchando", True)
+
+    def test_active_volume_takes_priority_over_passive_wake(self) -> None:
+        status = {
+            "mode": "both",
+            "fsm_state": "ACTIVE_VOLUME",
+            "voice": {"state": "LISTENING_WAKE"},
+        }
+        assert resolve_orb_visual(status) == ("#06b6d4", "Volumen", True)
+
+    def test_voice_only_mode_with_paused_camera_shows_wake_not_paused(self) -> None:
+        status = {
+            "mode": "voice",
+            "health": "PAUSED",
+            "fsm_state": "DISABLED",
+            "voice": {"state": "LISTENING_WAKE"},
+        }
+        assert resolve_orb_visual(status) == ("#10b981", "Di Numbana", False)
+
+
+class TestComputePopoverPosition:
+    """Tests for compute_popover_position clamping near all 4 screen edges."""
+
+    @pytest.mark.parametrize(
+        ("name", "orb_rect", "expected_side"),
+        [
+            ("bottom_right", (1828, 988, 64, 64), "left"),
+            ("top_right", (1828, 28, 64, 64), "left"),
+            ("top_left", (28, 28, 64, 64), "right"),
+            ("bottom_left", (28, 988, 64, 64), "right"),
+            ("overflow_top_left", (-20, -20, 64, 64), "right"),
+            ("overflow_bottom_right", (1900, 1060, 64, 64), "left"),
+        ],
+    )
+    def test_clamps_inside_primary_screen_edges(
+        self,
+        name: str,
+        orb_rect: tuple[int, int, int, int],
+        expected_side: str,
+    ) -> None:
+        screen = (0, 0, 1920, 1080)
+        pop_w, pop_h = (320, 380)
+        x, y = compute_popover_position(orb_rect, (pop_w, pop_h), screen, gap=12)
+
+        # Must never clip off-screen
+        assert screen[0] <= x <= screen[0] + screen[2] - pop_w, f"{name}: x={x} out of bounds"
+        assert screen[1] <= y <= screen[1] + screen[3] - pop_h, f"{name}: y={y} out of bounds"
+
+        if expected_side == "left":
+            assert x + pop_w <= orb_rect[0] or x == screen[0]
+        else:
+            assert x >= orb_rect[0] + orb_rect[2] or x == screen[0] + screen[2] - pop_w
+
+    def test_negative_secondary_monitor_origin_is_respected(self) -> None:
+        screen = (-1920, 0, 1920, 1080)
+        pop_w, pop_h = (320, 360)
+        # Orb near left edge of negative-X monitor
+        x, y = compute_popover_position((-1900, 1000, 64, 64), (pop_w, pop_h), screen, gap=12)
+        assert -1920 <= x <= -320
+        assert 0 <= y <= 1080 - pop_h
+
+
+class TestBubbleApiClient:
+    """Tests for BubbleApiClient REST requests and Origin headers."""
+
+    def test_set_mode_posts_expected_json_and_origin(self) -> None:
+        opener = _RecordingOpener({("POST", "/api/mode"): {"mode": "both"}})
+        client = BubbleApiClient("http://127.0.0.1:8765/", opener=opener)
+
+        resp = client.set_mode("both")
+        assert resp == {"mode": "both"}
+        assert len(opener.calls) == 1
+        call = opener.calls[0]
+        assert call["method"] == "POST"
+        assert call["url"] == "http://127.0.0.1:8765/api/mode"
+        assert call["headers"]["origin"] == "http://127.0.0.1:8765"
+        assert call["headers"]["content-type"] == "application/json"
+        assert call["body"] == {"mode": "both"}
+        assert call["timeout"] == pytest.approx(1.5)
+
+    def test_set_mode_rejects_invalid_mode(self) -> None:
+        client = BubbleApiClient(opener=_RecordingOpener())
+        with pytest.raises(ValueError, match="Unsupported mode"):
+            client.set_mode("turbo")
+
+    def test_trigger_listen_posts_voice_listen(self) -> None:
+        opener = _RecordingOpener({("POST", "/api/voice/listen"): {"started": True}})
+        client = BubbleApiClient("http://127.0.0.1:9001", opener=opener)
+
+        resp = client.trigger_listen()
+        assert resp == {"started": True}
+        call = opener.calls[0]
+        assert call["method"] == "POST"
+        assert call["url"] == "http://127.0.0.1:9001/api/voice/listen"
+        assert call["headers"]["origin"] == "http://127.0.0.1:9001"
+
+    def test_resolve_confirmation_posts_decision(self) -> None:
+        opener = _RecordingOpener({("POST", "/api/voice/confirm"): {"ok": True}})
+        client = BubbleApiClient("http://127.0.0.1:8765", opener=opener)
+
+        client.resolve_confirmation("confirm")
+        assert opener.calls[0]["method"] == "POST"
+        assert opener.calls[0]["url"].endswith("/api/voice/confirm")
+        assert opener.calls[0]["body"] == {"decision": "confirm"}
+
+        with pytest.raises(ValueError, match="Unsupported decision"):
+            client.resolve_confirmation("maybe")
+
+    def test_set_volume_and_toggle_mute_post_audio_volume(self) -> None:
+        opener = _RecordingOpener({("POST", "/api/audio/volume"): {"volume": 0.72, "muted": True}})
+        client = BubbleApiClient("http://127.0.0.1:8765", opener=opener)
+
+        client.set_volume(72, target_app="spotify.exe")
+        client.toggle_mute()
+        client.toggle_mute()
+
+        assert len(opener.calls) == 3
+        assert opener.calls[0]["method"] == "POST"
+        assert opener.calls[0]["url"] == "http://127.0.0.1:8765/api/audio/volume"
+        assert opener.calls[0]["body"] == {"level_percent": 72, "target_app": "spotify.exe"}
+
+        assert opener.calls[1]["method"] == "POST"
+        assert opener.calls[1]["url"] == "http://127.0.0.1:8765/api/audio/volume"
+        assert opener.calls[1]["body"] == {"muted": True}
+
+        assert opener.calls[2]["method"] == "POST"
+        assert opener.calls[2]["url"] == "http://127.0.0.1:8765/api/audio/volume"
+        assert opener.calls[2]["body"] == {"muted": False}
+
+    def test_set_target_app_puts_config(self) -> None:
+        opener = _RecordingOpener({("PUT", "/api/config"): {"volume": {"target_app": "opera.exe"}}})
+        client = BubbleApiClient("http://127.0.0.1:8765", opener=opener)
+
+        client.set_target_app("opera.exe")
+        assert opener.calls[0]["method"] == "PUT"
+        assert opener.calls[0]["url"] == "http://127.0.0.1:8765/api/config"
+        assert opener.calls[0]["body"] == {"volume": {"target_app": "opera.exe"}}
+
+    def test_fetch_state_merges_status_voice_and_sessions(self) -> None:
+        opener = _RecordingOpener(
+            {
+                ("GET", "/api/status"): {
+                    "health": "OK",
+                    "fsm_state": "IDLE",
+                    "camera_enabled": True,
+                    "audio": {"configured_target": "master", "volume": 0.55, "muted": False},
+                },
+                ("GET", "/api/voice/status"): {
+                    "enabled": True,
+                    "state": "LISTENING_WAKE",
+                    "last_transcript": "hola numbana",
+                },
+                ("GET", "/api/audio/sessions"): {
+                    "configured_target": "master",
+                    "sessions": [{"process_name": "spotify.exe", "display_name": "Spotify"}],
+                },
+            }
+        )
+        client = BubbleApiClient("http://127.0.0.1:8765", opener=opener)
+
+        state = client.fetch_state()
+        assert state["connected"] is True
+        assert state["mode"] == "both"
+        assert state["voice"]["state"] == "LISTENING_WAKE"
+        assert state["audio_sessions"][0]["process_name"] == "spotify.exe"
+        assert len(opener.calls) == 3
+
+    def test_fetch_state_handles_offline_backend_gracefully(self) -> None:
+        def _boom(_req: Request, timeout: float | None = None) -> Any:
+            raise ConnectionRefusedError("backend offline")
+
+        client = BubbleApiClient("http://127.0.0.1:8765", opener=_boom)
+        state = client.fetch_state()
+        assert state["connected"] is False
+        assert "backend offline" in state["error"]
+
+
+def test_pyside6_import_and_lazy_entrypoint_available() -> None:
+    import PySide6.QtWidgets as qt_widgets
+
+    assert hasattr(qt_widgets, "QApplication")
+    assert callable(run_bubble_ui)

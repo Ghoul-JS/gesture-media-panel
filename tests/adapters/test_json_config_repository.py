@@ -289,6 +289,12 @@ def test_legacy_config_without_voice_loads_defaults_and_voice_round_trip_preserv
         groq_api_key="gsk_custom_test_key",
         groq_stt_model="whisper-large-v3",
         input_device="USB Microphone (2- Audio)",
+        assistant_name="Numbana Pro",
+        tts_voice="es-AR-ElenaNeural",
+        wake_word_mode="openwakeword",
+        wake_word_threshold=0.55,
+        mic_rms_threshold=220.0,
+        mic_gain=2.4,
     )
     custom = AppConfig(voice=custom_voice)
     repo.save(custom)
@@ -304,12 +310,21 @@ def test_legacy_config_without_voice_loads_defaults_and_voice_round_trip_preserv
     assert type(reloaded.voice.silence_timeout_ms) is int
     assert type(reloaded.voice.max_capture_ms) is int
     assert type(reloaded.voice.confirmation_timeout_ms) is int
+    assert type(reloaded.voice.wake_word_threshold) is float
+    assert type(reloaded.voice.mic_rms_threshold) is float
+    assert type(reloaded.voice.mic_gain) is float
     assert reloaded.voice.whisper_model == "small"
     assert reloaded.voice.llm_provider == "ollama"
     assert reloaded.voice.stt_provider == "groq"
     assert reloaded.voice.groq_api_key == "gsk_custom_test_key"
     assert reloaded.voice.groq_stt_model == "whisper-large-v3"
     assert reloaded.voice.input_device == "USB Microphone (2- Audio)"
+    assert reloaded.voice.assistant_name == "Numbana Pro"
+    assert reloaded.voice.tts_voice == "es-AR-ElenaNeural"
+    assert reloaded.voice.wake_word_mode == "openwakeword"
+    assert reloaded.voice.wake_word_threshold == 0.55
+    assert reloaded.voice.mic_rms_threshold == 220.0
+    assert reloaded.voice.mic_gain == 2.4
 
 
 def test_legacy_voice_section_without_stt_or_device_fields_loads_defaults(
@@ -338,3 +353,46 @@ def test_legacy_voice_section_without_stt_or_device_fields_loads_defaults(
     assert loaded.voice.groq_api_key == defaults.groq_api_key == ""
     assert loaded.voice.groq_stt_model == defaults.groq_stt_model == "whisper-large-v3-turbo"
     assert loaded.voice.input_device == defaults.input_device == "default"
+    assert loaded.voice.assistant_name == defaults.assistant_name == "Numbana"
+    assert loaded.voice.tts_voice == defaults.tts_voice == "es-CO-SalomeNeural"
+    assert loaded.voice.wake_word_mode == defaults.wake_word_mode == "numbana"
+    assert loaded.voice.wake_word_threshold == defaults.wake_word_threshold == 0.35
+    assert loaded.voice.mic_rms_threshold == defaults.mic_rms_threshold == 140.0
+    assert loaded.voice.mic_gain == defaults.mic_gain == 1.8
+
+
+def test_invalid_numbana_voice_config_triggers_backup_and_reset(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    invalid_payload = {
+        "schema_version": 1,
+        "voice": {
+            "wake_word_mode": "invalid_mode",
+            "mic_gain": 9.5,
+        },
+    }
+    cfg_path.write_text(json.dumps(invalid_payload), encoding="utf-8")
+
+    repo = JsonConfigRepository(config_path=cfg_path, timestamp_ms_fn=lambda: 777777)
+    loaded = repo.load()
+
+    assert loaded == AppConfig()
+    assert (tmp_path / "config.json.corrupt.777777.bak").is_file()
+
+
+def test_legacy_retired_groq_llm_model_is_migrated_transparently(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    legacy_payload = {
+        "schema_version": 1,
+        "voice": {
+            "enabled": True,
+            "llm_provider": "groq",
+            "llm_model": "llama-3.3-70b-versatile",
+        },
+    }
+    cfg_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+    loaded = JsonConfigRepository(config_path=cfg_path).load()
+    assert loaded.voice.enabled is True
+    assert loaded.voice.llm_provider == "groq"
+    assert loaded.voice.llm_model == "openai/gpt-oss-20b"
+    assert VoiceConfig().llm_model == "openai/gpt-oss-20b"

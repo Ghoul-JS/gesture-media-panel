@@ -132,6 +132,17 @@ def _serialize_app_config(config: AppConfig) -> dict[str, Any]:
             "groq_api_key_set": bool(config.voice.groq_api_key),
             "groq_stt_model": config.voice.groq_stt_model,
             "input_device": config.voice.input_device,
+            "assistant_name": config.voice.assistant_name,
+            "tts_voice": config.voice.tts_voice,
+            "wake_word_mode": config.voice.wake_word_mode,
+            "wake_word_threshold": config.voice.wake_word_threshold,
+            "mic_rms_threshold": config.voice.mic_rms_threshold,
+            "mic_gain": config.voice.mic_gain,
+            "spotify_client_id": config.voice.spotify_client_id,
+            "spotify_client_secret": "",
+            "spotify_credentials_set": bool(
+                config.voice.spotify_client_id and config.voice.spotify_client_secret
+            ),
         },
     }
 

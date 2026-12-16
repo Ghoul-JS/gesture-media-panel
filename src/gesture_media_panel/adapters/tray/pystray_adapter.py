@@ -366,6 +366,18 @@ class PystrayAdapter:
         else:
             icon.run()
 
+    def run_detached(self, *, setup: Callable[[Any], None] | None = None) -> None:
+        """Run the pystray message loop in a detached thread when supported."""
+        icon = self.create_icon()
+        detached_fn = getattr(icon, "run_detached", None)
+        if not callable(detached_fn):
+            logger.debug("pystray.Icon does not support run_detached(); skipping detached tray.")
+            return
+        if setup is not None:
+            detached_fn(setup=setup)
+        else:
+            detached_fn()
+
     def stop(self) -> None:
         """Stop the System Tray icon cleanly (idempotent)."""
         with self._lock:
