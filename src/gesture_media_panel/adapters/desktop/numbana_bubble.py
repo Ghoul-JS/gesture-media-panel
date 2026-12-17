@@ -343,6 +343,21 @@ class BubbleApiClient:
             raise ValueError("target_app must be a non-empty string")
         return self._request_json("PUT", "/api/config", {"volume": {"target_app": cleaned}})
 
+    def set_hands_free(self, enabled: bool) -> bool:
+        """Toggle continuous hands-free 'Numbana' wake-word listening via PUT /api/config."""
+        want_enabled = bool(enabled)
+        voice_patch: dict[str, Any] = (
+            {
+                "enabled": True,
+                "wake_word_enabled": True,
+                "wake_word_mode": "numbana",
+            }
+            if want_enabled
+            else {"wake_word_enabled": False}
+        )
+        self._request_json("PUT", "/api/config", {"voice": voice_patch})
+        return True
+
     def fetch_update_status(self) -> dict[str, Any]:
         """Read cached update check status via GET /api/updates/status."""
         try:
@@ -415,23 +430,32 @@ def open_update_download(
         return False
 
 
+def _extract_text_field(value: Any, keys: Sequence[str] = ("text",)) -> str:
+    """Safely coerce a plain string or Mapping payload into display text, never a raw dict."""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, Mapping):
+        for key in keys:
+            candidate = value.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+    return ""
+
+
 def _extract_dialog_lines(state: Mapping[str, Any]) -> tuple[str, str]:
     """Extract (user_transcript, numbana_reply) strings cleanly from polled state."""
     voice = state.get("voice") if isinstance(state.get("voice"), Mapping) else {}
-    transcript = str(voice.get("last_transcript") or "").strip()
+    transcript = _extract_text_field(voice.get("last_transcript"), ("text", "transcript"))
 
-    reply = str(voice.get("last_reply") or "").strip()
+    reply = _extract_text_field(
+        voice.get("last_reply"),
+        ("reply", "text", "message", "summary", "detail"),
+    )
     if not reply:
-        last_action = voice.get("last_action")
-        if isinstance(last_action, Mapping):
-            reply = str(
-                last_action.get("reply")
-                or last_action.get("summary")
-                or last_action.get("detail")
-                or ""
-            ).strip()
-        elif isinstance(last_action, str):
-            reply = last_action.strip()
+        reply = _extract_text_field(
+            voice.get("last_action"),
+            ("reply", "summary", "detail", "message", "text"),
+        )
 
     return transcript, reply
 
@@ -441,16 +465,19 @@ def _extract_pending_text(state: Mapping[str, Any]) -> str | None:
     pending = voice.get("pending_confirmation")
     if not pending:
         return None
-    if isinstance(pending, Mapping):
-        text = str(
-            pending.get("summary")
-            or pending.get("description")
-            or pending.get("prompt")
-            or pending.get("tool_name")
-            or "Confirmar acción pendiente"
-        ).strip()
-        return text or "Confirmar acción pendiente"
-    return str(pending).strip() or "Confirmar acción pendiente"
+    text = _extract_text_field(pending, ("summary", "description", "prompt", "tool_name"))
+    return text or "Confirmar acción pendiente"
+
+
+def _is_hands_free_active(state: Mapping[str, Any]) -> bool:
+    """Return True when continuous voice wake-word listening is active in polled state."""
+    voice = state.get("voice") if isinstance(state.get("voice"), Mapping) else {}
+    wake_mode = str(voice.get("wake_word_mode") or "numbana").strip().lower()
+    return (
+        bool(voice.get("enabled"))
+        and bool(voice.get("wake_word_enabled"))
+        and wake_mode != "off"
+    )
 
 
 def _create_bubble_windows(
@@ -478,6 +505,7 @@ def _create_bubble_windows(
     )
     from PySide6.QtWidgets import (
         QApplication,
+        QCheckBox,
         QComboBox,
         QFrame,
         QHBoxLayout,
@@ -593,6 +621,32 @@ def _create_bubble_windows(
     QPushButton#talkBtn[listening="true"] {
         background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #9333ea, stop:1 #c084fc);
         border: 1px solid rgba(233, 213, 255, 0.7);
+    }
+    QFrame#handsFreeRow {
+        background-color: rgba(9, 13, 20, 210);
+        border: 1px solid rgba(148, 163, 184, 0.14);
+        border-radius: 9px;
+    }
+    QCheckBox#handsFreeToggle {
+        color: #cbd5e1;
+        font-family: "Segoe UI", sans-serif;
+        font-size: 11px;
+        font-weight: 600;
+        spacing: 8px;
+    }
+    QCheckBox#handsFreeToggle::indicator {
+        width: 15px;
+        height: 15px;
+        border-radius: 4px;
+        border: 1px solid rgba(148, 163, 184, 0.40);
+        background-color: rgba(15, 23, 42, 0.95);
+    }
+    QCheckBox#handsFreeToggle::indicator:hover {
+        border: 1px solid rgba(52, 211, 153, 0.75);
+    }
+    QCheckBox#handsFreeToggle::indicator:checked {
+        background-color: #10b981;
+        border: 1px solid #34d399;
     }
     QFrame#dialogBox {
         background-color: rgba(9, 13, 20, 225);
@@ -845,6 +899,24 @@ def _create_bubble_windows(
             self._talk_btn.clicked.connect(self._on_talk_clicked)
             layout.addWidget(self._talk_btn)
 
+            # 3b. Quick Hands-Free Toggle ("Numbana" continuous wake-word listening)
+            hands_free_row = QFrame(card)
+            hands_free_row.setObjectName("handsFreeRow")
+            hands_free_layout = QHBoxLayout(hands_free_row)
+            hands_free_layout.setContentsMargins(10, 6, 10, 6)
+            hands_free_layout.setSpacing(6)
+
+            self._hands_free_checkbox = QCheckBox(
+                'Escucha manos libres ("Numbana")',
+                hands_free_row,
+            )
+            self._hands_free_checkbox.setObjectName("handsFreeToggle")
+            self._hands_free_checkbox.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            self._hands_free_checkbox.toggled.connect(self._on_hands_free_toggled)
+
+            hands_free_layout.addWidget(self._hands_free_checkbox, 1)
+            layout.addWidget(hands_free_row)
+
             # 4. Live Mini Dialog Box
             dialog_box = QFrame(card)
             dialog_box.setObjectName("dialogBox")
@@ -976,6 +1048,10 @@ def _create_bubble_windows(
         def _on_talk_clicked(self) -> None:
             run_async(api.trigger_listen)
 
+        def _on_hands_free_toggled(self, checked: bool) -> None:
+            want_enabled = bool(checked)
+            run_async(lambda: api.set_hands_free(want_enabled))
+
         def _on_update_download_clicked(self) -> None:
             if self._update_download_url:
                 open_update_url(self._update_download_url)
@@ -1105,6 +1181,14 @@ def _create_bubble_windows(
                 self._talk_btn.setProperty("listening", is_voice_active)
                 self._talk_btn.style().unpolish(self._talk_btn)
                 self._talk_btn.style().polish(self._talk_btn)
+
+            hands_free_on = _is_hands_free_active(state)
+            if self._hands_free_checkbox.isChecked() != hands_free_on:
+                self._hands_free_checkbox.blockSignals(True)
+                try:
+                    self._hands_free_checkbox.setChecked(hands_free_on)
+                finally:
+                    self._hands_free_checkbox.blockSignals(False)
 
             transcript, reply = _extract_dialog_lines(state)
             self._dialog_user.setText(f"Tú: {transcript}" if transcript else "Tú: —")

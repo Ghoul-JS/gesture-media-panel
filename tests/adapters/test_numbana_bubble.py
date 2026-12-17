@@ -22,7 +22,11 @@ from gesture_media_panel.adapters.desktop import (
     resolve_orb_visual,
     run_bubble_ui,
 )
-from gesture_media_panel.adapters.desktop.numbana_bubble import _create_bubble_windows
+from gesture_media_panel.adapters.desktop.numbana_bubble import (
+    _create_bubble_windows,
+    _extract_dialog_lines,
+    _is_hands_free_active,
+)
 
 
 class _FakeHttpResponse:
@@ -282,6 +286,29 @@ class TestBubbleApiClient:
         assert opener.calls[0]["url"] == "http://127.0.0.1:8765/api/config"
         assert opener.calls[0]["body"] == {"volume": {"target_app": "opera.exe"}}
 
+    def test_set_hands_free_puts_expected_voice_config_payloads(self) -> None:
+        opener = _RecordingOpener({("PUT", "/api/config"): {"voice": {"enabled": True}}})
+        client = BubbleApiClient("http://127.0.0.1:8765", opener=opener)
+
+        assert client.set_hands_free(True) is True
+        assert client.set_hands_free(False) is True
+
+        assert len(opener.calls) == 2
+        assert opener.calls[0]["method"] == "PUT"
+        assert opener.calls[0]["url"] == "http://127.0.0.1:8765/api/config"
+        assert opener.calls[0]["headers"]["origin"] == "http://127.0.0.1:8765"
+        assert opener.calls[0]["body"] == {
+            "voice": {
+                "enabled": True,
+                "wake_word_enabled": True,
+                "wake_word_mode": "numbana",
+            }
+        }
+
+        assert opener.calls[1]["method"] == "PUT"
+        assert opener.calls[1]["url"] == "http://127.0.0.1:8765/api/config"
+        assert opener.calls[1]["body"] == {"voice": {"wake_word_enabled": False}}
+
     def test_fetch_state_merges_status_voice_and_sessions(self) -> None:
         opener = _RecordingOpener(
             {
@@ -498,8 +525,171 @@ class TestBubbleUpdateBanner:
         orb.close()
 
 
+def test_extract_dialog_lines_handles_transcript_dict_and_plain_string() -> None:
+    # Real /api/voice/status shape: last_transcript is a serialized dict
+    state_dict = {
+        "voice": {
+            "last_transcript": {
+                "text": "Ahora, FL Studio.",
+                "language": "Spanish",
+                "confidence": 0.439,
+                "latency_ms": 215.4,
+                "timestamp_ms": 1700000000000,
+            },
+            "last_reply": "Abriendo FL Studio 2024.",
+        }
+    }
+    transcript, reply = _extract_dialog_lines(state_dict)
+    assert transcript == "Ahora, FL Studio."
+    assert reply == "Abriendo FL Studio 2024."
+    assert "{" not in transcript
+    assert "confidence" not in transcript
+
+    # Backwards compatibility: plain string last_transcript + dict last_action fallback
+    state_str = {
+        "voice": {
+            "last_transcript": "  hola numbana  ",
+            "last_reply": "",
+            "last_action": {
+                "tool_name": "open_app",
+                "summary": "Abriendo Spotify.",
+                "detail": "ok",
+            },
+        }
+    }
+    transcript_str, reply_str = _extract_dialog_lines(state_str)
+    assert transcript_str == "hola numbana"
+    assert reply_str == "Abriendo Spotify."
+
+    # Defensive: dicts lacking string keys must NEVER leak raw dict reprs
+    state_weird = {
+        "voice": {
+            "last_transcript": {"confidence": 0.5, "language": "es"},
+            "last_reply": {"nested": {"bad": True}},
+            "last_action": {"summary": {"not_a_str": 123}},
+        }
+    }
+    transcript_weird, reply_weird = _extract_dialog_lines(state_weird)
+    assert transcript_weird == ""
+    assert reply_weird == ""
+
+
 def test_pyside6_import_and_lazy_entrypoint_available() -> None:
     import PySide6.QtWidgets as qt_widgets
 
     assert hasattr(qt_widgets, "QApplication")
     assert callable(run_bubble_ui)
+
+
+class TestBubbleHandsFreeToggle:
+    """Tests for the quick hands-free 'Numbana' checkbox in NumbanaPopoverWindow."""
+
+    @pytest.mark.parametrize(
+        ("voice", "expected"),
+        [
+            ({"enabled": True, "wake_word_enabled": True, "wake_word_mode": "numbana"}, True),
+            ({"enabled": True, "wake_word_enabled": True}, True),
+            ({"enabled": True, "wake_word_enabled": True, "wake_word_mode": "openwakeword"}, True),
+            ({"enabled": True, "wake_word_enabled": True, "wake_word_mode": "off"}, False),
+            ({"enabled": True, "wake_word_enabled": False, "wake_word_mode": "numbana"}, False),
+            ({"enabled": False, "wake_word_enabled": True, "wake_word_mode": "numbana"}, False),
+            ({}, False),
+        ],
+    )
+    def test_is_hands_free_active_helper(self, voice: dict[str, Any], expected: bool) -> None:
+        assert _is_hands_free_active({"voice": voice}) is expected
+
+    def test_popover_hands_free_toggle_sync_no_loop_and_click_triggers_api(self) -> None:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        assert app is not None
+
+        opener = _RecordingOpener({("PUT", "/api/config"): {"ok": True}})
+        client = BubbleApiClient("http://127.0.0.1:8765", opener=opener)
+        popover, orb = _create_bubble_windows(
+            api=client,
+            run_async=lambda fn: fn(),
+            open_settings=lambda: None,
+            quit_application=lambda: None,
+        )
+
+        checkbox = popover._hands_free_checkbox
+        assert checkbox.text() == 'Escucha manos libres ("Numbana")'
+
+        base_state: dict[str, Any] = {
+            "connected": True,
+            "mode": "both",
+            "fsm_state": "IDLE",
+            "audio": {"volume": 0.5, "muted": False, "configured_target": "master"},
+            "voice": {
+                "enabled": True,
+                "state": "LISTENING_WAKE",
+                "wake_word_enabled": True,
+                "wake_word_mode": "numbana",
+            },
+        }
+
+        # Polling syncs checkbox -> checked WITHOUT triggering PUT /api/config
+        popover.apply_state(base_state)
+        assert checkbox.isChecked() is True
+        assert popover._status_badge.text() == "Di Numbana"
+        assert opener.calls == []
+
+        # Polling with wake_word_enabled=False -> unchecked WITHOUT triggering PUT /api/config
+        state_wake_off = dict(base_state)
+        state_wake_off["voice"] = {
+            "enabled": True,
+            "state": "IDLE",
+            "wake_word_enabled": False,
+            "wake_word_mode": "numbana",
+        }
+        popover.apply_state(state_wake_off)
+        assert checkbox.isChecked() is False
+        assert popover._status_badge.text() == "Listo"
+        assert opener.calls == []
+
+        # Polling with voice.enabled=False (even if wake_word_enabled=True) -> unchecked, no PUT
+        state_voice_off = dict(base_state)
+        state_voice_off["mode"] = "gestures"
+        state_voice_off["voice"] = {
+            "enabled": False,
+            "state": "OFF",
+            "wake_word_enabled": True,
+            "wake_word_mode": "numbana",
+        }
+        popover.apply_state(state_voice_off)
+        assert checkbox.isChecked() is False
+        assert opener.calls == []
+
+        # User clicks checkbox ON -> triggers PUT /api/config with full wake enable payload
+        checkbox.click()
+        assert checkbox.isChecked() is True
+        assert len(opener.calls) == 1
+        assert opener.calls[0]["method"] == "PUT"
+        assert opener.calls[0]["url"] == "http://127.0.0.1:8765/api/config"
+        assert opener.calls[0]["body"] == {
+            "voice": {
+                "enabled": True,
+                "wake_word_enabled": True,
+                "wake_word_mode": "numbana",
+            }
+        }
+
+        # User clicks checkbox OFF -> triggers PUT /api/config disabling only wake_word_enabled
+        checkbox.click()
+        assert checkbox.isChecked() is False
+        assert len(opener.calls) == 2
+        assert opener.calls[1]["method"] == "PUT"
+        assert opener.calls[1]["body"] == {"voice": {"wake_word_enabled": False}}
+
+        # Popover height resizes cleanly without clipping
+        popover.adjustSize()
+        assert popover.width() == 320
+        assert popover.sizeHint().height() > 0
+
+        popover.close()
+        orb.close()

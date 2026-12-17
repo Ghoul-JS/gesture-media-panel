@@ -61,7 +61,9 @@ class TestVoiceConfigAndModels:
     def test_app_config_includes_default_voice_config(self) -> None:
         app_cfg = AppConfig()
         assert app_cfg.voice == VoiceConfig()
-        assert app_cfg.voice.enabled is False
+        assert app_cfg.voice.enabled is True
+        assert app_cfg.voice.wake_word_enabled is True
+        assert app_cfg.voice.tts_enabled is True
         assert app_cfg.voice.language == "es"
         assert app_cfg.voice.whisper_model == "base"
         assert app_cfg.voice.llm_provider == "groq"
@@ -80,6 +82,12 @@ class TestVoiceConfigAndModels:
         assert "numbana" in VALID_WAKE_WORD_MODES
         assert "es-CO-SalomeNeural" in VALID_TTS_VOICES
         assert callable(extract_numbana_wake_command)
+
+        # Explicit disabled state remains valid
+        disabled_cfg = VoiceConfig(enabled=False, wake_word_enabled=False, tts_enabled=False)
+        assert disabled_cfg.enabled is False
+        assert disabled_cfg.wake_word_enabled is False
+        assert disabled_cfg.tts_enabled is False
 
     @pytest.mark.parametrize(
         "kwargs",

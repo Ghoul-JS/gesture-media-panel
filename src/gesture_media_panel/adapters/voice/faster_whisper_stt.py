@@ -36,7 +36,7 @@ DEFAULT_WHISPER_MODEL_SIZE: str = "base"
 DEFAULT_WHISPER_DEVICE: str = "cpu"
 DEFAULT_WHISPER_COMPUTE_TYPE: str = "int8"
 TARGET_SAMPLE_RATE_HZ: int = 16_000
-DEFAULT_WORKER_STARTUP_TIMEOUT_S: float = 60.0
+DEFAULT_WORKER_STARTUP_TIMEOUT_S: float = 180.0
 DEFAULT_WORKER_REQUEST_TIMEOUT_S: float = 60.0
 DEFAULT_WORKER_SHUTDOWN_TIMEOUT_S: float = 2.0
 
@@ -763,6 +763,7 @@ def create_speech_to_text(
     initial_prompt: str = DEFAULT_WHISPER_INITIAL_PROMPT,
     beam_size: int = DEFAULT_WHISPER_BEAM_SIZE,
     model_factory: WhisperModelFactory | None = None,
+    startup_timeout_s: float = DEFAULT_WORKER_STARTUP_TIMEOUT_S,
 ) -> FasterWhisperSTT | NullSpeechToText:
     """Create a ``FasterWhisperSTT`` adapter if available, else ``NullSpeechToText``."""
     stt = FasterWhisperSTT(
@@ -773,6 +774,7 @@ def create_speech_to_text(
         initial_prompt=initial_prompt,
         beam_size=beam_size,
         model_factory=model_factory,
+        startup_timeout_s=startup_timeout_s,
     )
     if stt.is_available:
         return stt

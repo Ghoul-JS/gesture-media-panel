@@ -2147,3 +2147,62 @@ def test_punctuation_only_transcript_ignored_and_open_url_passes_browser_arg() -
     assert act_fallback.status == "executed"
     assert orch.get_status()["last_reply"] == os_exec.next_message
     assert tts.spoken[-1] == (os_exec.next_message, "es", False)
+
+
+def test_fresh_default_config_starts_in_listening_wake_and_toggles_cleanly() -> None:
+    """Fresh install AppConfig() starts ready out-of-the-box in LISTENING_WAKE."""
+    default_cfg = AppConfig()
+    assert default_cfg.voice.enabled is True
+    assert default_cfg.voice.wake_word_enabled is True
+    assert default_cfg.voice.wake_word_mode == "numbana"
+    assert default_cfg.voice.tts_enabled is True
+    assert default_cfg.voice.assistant_name == "Numbana"
+    assert default_cfg.voice.tts_voice == "es-CO-SalomeNeural"
+
+    hotkey = FakeHotkeyListener()
+    numbana_listener = FakeNumbanaListener()
+    tts = FakeTTS()
+    base_orch, mic, stt, audio, _, _, _, pub, clock = _make_stack(voice_cfg=default_cfg.voice)
+    orch = VoiceOrchestrator(
+        audio_capture=mic,
+        stt=stt,
+        audio_controller=audio,
+        command_dispatcher=base_orch._command_dispatcher,
+        config=default_cfg,
+        event_publisher=pub,
+        hotkey_listener=hotkey,
+        numbana_listener=numbana_listener,
+        tts=tts,
+        clock_ms_fn=clock,
+    )
+
+    # Fresh start immediately listens for "Numbana"
+    orch.start()
+    assert orch.state is VoiceState.LISTENING_WAKE
+    assert numbana_listener.is_running is True
+    assert hotkey.is_running is True
+
+    # Turning off hands-free only (keeping voice enabled) transitions to IDLE
+    orch.update_config(
+        AppConfig(voice=VoiceConfig(enabled=True, wake_word_enabled=False, tts_enabled=True))
+    )
+    assert orch.state is VoiceState.IDLE
+    assert numbana_listener.is_running is False
+    assert hotkey.is_running is True
+
+    # Disabling voice completely (e.g., Gestos / Pausar mode) stops hotkey and goes OFF
+    orch.update_config(
+        AppConfig(voice=VoiceConfig(enabled=False, wake_word_enabled=True, tts_enabled=True))
+    )
+    assert orch.state is VoiceState.OFF
+    assert numbana_listener.is_running is False
+    assert hotkey.is_running is False
+
+    # Re-enabling voice (e.g., Voz / Ambos mode or 1-click hands-free toggle) resumes LISTENING_WAKE
+    orch.update_config(default_cfg)
+    assert orch.state is VoiceState.LISTENING_WAKE
+    assert numbana_listener.is_running is True
+    assert hotkey.is_running is True
+
+    orch.stop()
+    assert orch.state is VoiceState.OFF

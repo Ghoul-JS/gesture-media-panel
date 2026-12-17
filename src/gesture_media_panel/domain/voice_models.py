@@ -47,8 +47,8 @@ class ActionRisk(str, Enum):
 class VoiceConfig:
     """Validated configuration for voice capture, STT, routing, ducking, LLM, and TTS."""
 
-    enabled: bool = False
-    wake_word_enabled: bool = False
+    enabled: bool = True
+    wake_word_enabled: bool = True
     wake_word: str = "hey_jarvis"
     ptt_hotkey: str = "ctrl+alt+space"
     language: str = "es"
@@ -61,7 +61,7 @@ class VoiceConfig:
     llm_provider: str = "groq"
     llm_model: str = "openai/gpt-oss-20b"
     llm_base_url: str = "https://api.groq.com/openai/v1"
-    tts_enabled: bool = False
+    tts_enabled: bool = True
     stt_provider: str = "auto"
     groq_api_key: str = ""
     groq_stt_model: str = "whisper-large-v3-turbo"

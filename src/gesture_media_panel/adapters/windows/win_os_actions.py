@@ -333,6 +333,18 @@ SPOKEN_APP_NICKNAMES: dict[str, str] = {
 
 _IGNORED_APP_WORD_RE = re.compile(r"\b(?:support center|readme|help|ayuda)\b")
 _IGNORED_APP_SUBSTRINGS: tuple[str, ...] = ("uninstall", "desinstalar")
+_LNK_CLSID: bytes = b"\x01\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46"
+_KNOWN_FOLDER_ENV_MAP: Mapping[str, tuple[str, tuple[str, ...]]] = {
+    "{6D809377-6AF0-444B-8957-A3773F02200E}": ("ProgramFiles", ()),
+    "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}": ("ProgramFiles(x86)", ()),
+    "{905E63B6-C1BF-494E-B29C-65B732D3D21A}": ("ProgramFiles", ()),
+    "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}": ("SystemRoot", ("System32",)),
+    "{F38BF404-1D43-42F2-9305-67DE0B28FC23}": ("SystemRoot", ()),
+}
+_KNOWN_FOLDER_PREFIX_RE = re.compile(r"^(\{[0-9A-Fa-f-]{36}\})[\\/](.+)$")
+_LOCAL_FS_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_VERSION_TOKEN_RE = re.compile(r"^v?(\d+)$")
+_MAX_OPEN_APP_LAUNCH_ATTEMPTS: int = 5
 
 _SAFE_EXE_TOKEN_RE = re.compile(r"^[a-z0-9._-]+$")
 _URI_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*:$")
@@ -1085,8 +1097,272 @@ class _AppEntry:
     norm_name: str
     tokens: tuple[str, ...]
     acronym: str
-    source: str  # "shortcut" or "start_app"
-    target: str  # path to .lnk or StartApps AppID
+    source: str  # "shortcut", "start_app", or "exe"
+    target: str  # path to .lnk, StartApps AppID, or executable path
+
+
+def _is_local_fs_path(path_str: str) -> bool:
+    """Return True when ``path_str`` is a local drive or absolute POSIX path (not URI/UNC)."""
+    cleaned = str(path_str or "").strip().strip('"')
+    if not cleaned:
+        return False
+    if cleaned.startswith(("\\\\", "//")):
+        return False
+    return bool(_LOCAL_FS_PATH_RE.match(cleaned) or cleaned.startswith("/"))
+
+
+def _read_utf16le_z(data: bytes, start: int, end: int) -> str:
+    if start < 0 or start >= end:
+        return ""
+    pos = start
+    while pos + 1 < end:
+        if data[pos] == 0 and data[pos + 1] == 0:
+            break
+        pos += 2
+    return data[start:pos].decode("utf-16-le", errors="replace").strip()
+
+
+def _read_ansi_z(data: bytes, start: int, end: int) -> str:
+    if start < 0 or start >= end:
+        return ""
+    nul = data.find(b"\x00", start, end)
+    raw = data[start:end] if nul == -1 else data[start:nul]
+    encoding = "mbcs" if sys.platform == "win32" else "cp1252"
+    return raw.decode(encoding, errors="replace").strip()
+
+
+def _join_lnk_path(base: str, suffix: str) -> str:
+    if not suffix:
+        return base
+    if base.endswith(("\\", "/")) or suffix.startswith(("\\", "/")):
+        return f"{base}{suffix}"
+    return f"{base}\\{suffix}"
+
+
+def _parse_lnk_target_fast(lnk_path: str | Path) -> str | None:
+    """Extract local target path from a Windows .lnk binary (MS-SHLLINK) in pure Python."""
+    try:
+        with Path(lnk_path).open("rb") as fh:
+            data = fh.read(65_536)
+    except OSError:
+        return None
+
+    data_len = len(data)
+    if data_len < 76:
+        return None
+    header_size = struct.unpack_from("<I", data, 0)[0]
+    if header_size != 0x0000004C or data[4:20] != _LNK_CLSID:
+        return None
+
+    flags = struct.unpack_from("<I", data, 20)[0]
+    offset = 76
+
+    # Optional LinkTargetIDList
+    if flags & 0x00000001:
+        if offset + 2 > data_len:
+            return None
+        id_list_size = struct.unpack_from("<H", data, offset)[0]
+        offset += 2 + id_list_size
+        if offset > data_len:
+            return None
+
+    # Optional LinkInfo
+    if flags & 0x00000002:
+        if offset + 4 > data_len:
+            return None
+        li_start = offset
+        li_size = struct.unpack_from("<I", data, li_start)[0]
+        li_end = li_start + li_size
+        if li_size >= 28 and li_end <= data_len:
+            (
+                _size,
+                li_hdr,
+                li_flags,
+                _vol_off,
+                lbp_off,
+                _net_off,
+                cps_off,
+            ) = struct.unpack_from("<7I", data, li_start)
+            if li_flags & 0x01:
+                # Prefer Unicode fields when LinkInfoHeaderSize >= 0x24
+                if li_hdr >= 0x24 and li_start + 36 <= li_end:
+                    lbp_u, cps_u = struct.unpack_from("<2I", data, li_start + 28)
+                    if lbp_u and li_start + lbp_u < li_end:
+                        base_u = _read_utf16le_z(data, li_start + lbp_u, li_end)
+                        suf_u = (
+                            _read_utf16le_z(data, li_start + cps_u, li_end)
+                            if cps_u and li_start + cps_u < li_end
+                            else ""
+                        )
+                        combined_u = _join_lnk_path(base_u, suf_u)
+                        if _is_local_fs_path(combined_u):
+                            return combined_u
+                if lbp_off and li_start + lbp_off < li_end:
+                    base_a = _read_ansi_z(data, li_start + lbp_off, li_end)
+                    suf_a = (
+                        _read_ansi_z(data, li_start + cps_off, li_end)
+                        if cps_off and li_start + cps_off < li_end
+                        else ""
+                    )
+                    combined_a = _join_lnk_path(base_a, suf_a)
+                    if _is_local_fs_path(combined_a):
+                        return combined_a
+            offset = li_end
+        else:
+            return None
+
+    # Optional StringData (Name, RelativePath, WorkingDir, Arguments, IconLocation)
+    is_unicode = bool(flags & 0x00000080)
+    char_size = 2 if is_unicode else 1
+    relative_path = ""
+    for bit in (0x04, 0x08, 0x10, 0x20, 0x40):
+        if flags & bit:
+            if offset + 2 > data_len:
+                break
+            count = struct.unpack_from("<H", data, offset)[0]
+            offset += 2
+            byte_len = count * char_size
+            if offset + byte_len > data_len:
+                break
+            if bit == 0x08 and byte_len > 0:
+                raw_rel = data[offset : offset + byte_len]
+                ansi_enc = "mbcs" if sys.platform == "win32" else "cp1252"
+                encoding = "utf-16-le" if is_unicode else ansi_enc
+                relative_path = raw_rel.decode(encoding, errors="replace").strip()
+            offset += byte_len
+
+    # Optional ExtraData blocks (EnvironmentVariableDataBlock = 0xA0000001)
+    while offset + 4 <= data_len:
+        block_size = struct.unpack_from("<I", data, offset)[0]
+        if block_size < 4 or offset + block_size > data_len:
+            break
+        if block_size >= 788:
+            sig = struct.unpack_from("<I", data, offset + 4)[0]
+            if sig == 0xA0000001:
+                env_target = _read_utf16le_z(data, offset + 268, offset + 788)
+                if not env_target:
+                    env_target = _read_ansi_z(data, offset + 8, offset + 268)
+                if env_target:
+                    expanded = os.path.expandvars(env_target).strip().strip('"')
+                    if _is_local_fs_path(expanded) and "%" not in expanded:
+                        return expanded
+        offset += block_size
+
+    if relative_path:
+        try:
+            resolved_rel = os.path.normpath(
+                os.path.join(str(Path(lnk_path).parent), relative_path)
+            )
+            if _is_local_fs_path(resolved_rel):
+                return resolved_rel
+        except OSError:
+            pass
+
+    return None
+
+
+def _resolve_known_folder_target(app_id: str) -> str | None:
+    """Resolve a Windows StartApp KnownFolder GUID prefix to a local filesystem path."""
+    cleaned = str(app_id or "").strip().strip('"')
+    match = _KNOWN_FOLDER_PREFIX_RE.match(cleaned)
+    if match is None:
+        return None
+    guid = match.group(1).upper()
+    rel_part = match.group(2).strip()
+    mapping = _KNOWN_FOLDER_ENV_MAP.get(guid)
+    if mapping is None or not rel_part:
+        return None
+    env_var, extra_parts = mapping
+    base = (os.environ.get(env_var) or os.environ.get(env_var.upper()) or "").strip()
+    if not base:
+        return None
+    rel_segments = tuple(seg for seg in re.split(r"[\\/]+", rel_part) if seg)
+    if not rel_segments:
+        return None
+    return str(Path(base).joinpath(*extra_parts, *rel_segments))
+
+
+def _is_app_entry_target_valid(
+    entry: _AppEntry,
+    *,
+    lnk_resolver: Callable[[str], str | None] = _parse_lnk_target_fast,
+    path_exists: Callable[[Path], bool] | None = None,
+) -> bool:
+    """Return False only when an entry is proven to point to a missing local file/executable."""
+    exists_fn = path_exists or (lambda path: path.exists())
+
+    def _safe_exists(path_str: str) -> bool:
+        try:
+            return bool(exists_fn(Path(path_str)))
+        except OSError:
+            return True
+
+    source = entry.source.strip().lower()
+    target = str(entry.target or "").strip().strip('"')
+    if not target:
+        return False
+
+    if source == "shortcut":
+        if not _safe_exists(target):
+            return False
+        resolved_target = lnk_resolver(target)
+        if resolved_target and _is_local_fs_path(resolved_target):
+            return _safe_exists(resolved_target)
+        return True
+
+    if source in {"start_app", "startapp"}:
+        resolved_kf = _resolve_known_folder_target(target)
+        if resolved_kf is not None:
+            return _safe_exists(resolved_kf)
+        if _is_local_fs_path(target):
+            return _safe_exists(target)
+        return True
+
+    if source == "exe" or _is_local_fs_path(target):
+        if _is_local_fs_path(target):
+            return _safe_exists(target)
+        return True
+
+    return True
+
+
+def _split_base_and_version(norm_name: str) -> tuple[str, tuple[int, ...]]:
+    """Split trailing numeric version tokens (e.g. 'fl studio 2024' -> ('fl studio', (2024,)))."""
+    tokens = norm_name.split()
+    if len(tokens) < 2:
+        return (norm_name, ())
+    version_rev: list[int] = []
+    idx = len(tokens) - 1
+    while idx >= 1:
+        m = _VERSION_TOKEN_RE.match(tokens[idx])
+        if m is None:
+            break
+        version_rev.append(int(m.group(1)))
+        idx -= 1
+    if not version_rev:
+        return (norm_name, ())
+    base = " ".join(tokens[: idx + 1])
+    version_rev.reverse()
+    return (base, tuple(version_rev))
+
+
+def _neg_version_key(version: tuple[int, ...]) -> tuple[int, int, int, int]:
+    """Return a 4-tuple sorting higher numeric versions first (e.g. 2024 > 21 > 20)."""
+    padded = (version + (0, 0, 0, 0))[:4]
+    return (-padded[0], -padded[1], -padded[2], -padded[3])
+
+
+def _format_open_app_os_error(app_label: str, exc: OSError) -> str:
+    """Format an OS launch failure into a friendly neutral Spanish user/TTS message."""
+    winerror = getattr(exc, "winerror", None)
+    if winerror == 1223:
+        return (
+            f"No se pudo abrir {app_label}: el acceso directo no es válido "
+            "o se canceló el permiso de administrador."
+        )
+    if isinstance(exc, FileNotFoundError) or winerror == 2:
+        return f"No encontré el ejecutable de {app_label} (puede que haya sido desinstalada)."
+    return f"No se pudo abrir {app_label} en este momento."
 
 
 def _make_app_entry(display_name: str, *, source: str, target: str) -> _AppEntry | None:
@@ -1449,6 +1725,7 @@ class Win32OSActionExecutor:
         spotify_client_secret: str = "",
         url_opener_fn: UrlOpenerFn | None = None,
         browser_resolver_fn: BrowserResolverFn | None = None,
+        app_target_validator_fn: Callable[[_AppEntry], bool] | None = None,
     ) -> None:
         self._startfile_fn: StartfileFn = startfile_fn or _default_startfile
         self._popen_fn: PopenFn = popen_fn or _default_popen
@@ -1507,6 +1784,7 @@ class Win32OSActionExecutor:
 
         self._url_opener_fn: UrlOpenerFn = url_opener_fn or urllib.request.urlopen
         self._browser_resolver_fn: BrowserResolverFn | None = browser_resolver_fn
+        self._app_target_validator_fn: Callable[[_AppEntry], bool] | None = app_target_validator_fn
         self._spotify_lock = threading.Lock()
         self._spotify_client_id: str = str(spotify_client_id or "").strip()
         self._spotify_client_secret: str = str(spotify_client_secret or "").strip()
@@ -1648,13 +1926,30 @@ class Win32OSActionExecutor:
         self._power_backend = _Win32PowerBackend()
         return self._power_backend
 
+    def _is_entry_target_valid(self, entry: _AppEntry) -> bool:
+        if self._app_target_validator_fn is not None:
+            return bool(self._app_target_validator_fn(entry))
+        return _is_app_entry_target_valid(entry)
+
+    def _resolve_entry_dedup_key(self, entry: _AppEntry) -> tuple[str, str]:
+        target = str(entry.target or "").strip()
+        if entry.source == "shortcut":
+            resolved = _parse_lnk_target_fast(target)
+            if resolved:
+                return (entry.source, os.path.normcase(os.path.normpath(resolved)))
+        elif entry.source in {"start_app", "startapp"}:
+            resolved_kf = _resolve_known_folder_target(target)
+            if resolved_kf:
+                return (entry.source, os.path.normcase(os.path.normpath(resolved_kf)))
+        return (entry.source, target.casefold() or entry.norm_name)
+
     def _get_app_entries(self) -> tuple[_AppEntry, ...]:
         with self._app_index_lock:
             if self._app_entries is not None:
                 return self._app_entries
 
             entries: list[_AppEntry] = []
-            seen_keys: set[tuple[str, str]] = set()
+            seen_keys: set[tuple[str, str, str]] = set()
 
             def _add_shortcut(path: Path) -> None:
                 if not path.is_file():
@@ -1664,7 +1959,7 @@ class Win32OSActionExecutor:
                 entry = _make_app_entry(path.stem, source="shortcut", target=str(path))
                 if entry is None:
                     return
-                key = ("shortcut", entry.norm_name)
+                key = ("shortcut", entry.norm_name, str(path).casefold())
                 if key not in seen_keys:
                     seen_keys.add(key)
                     entries.append(entry)
@@ -1701,7 +1996,7 @@ class Win32OSActionExecutor:
                 entry = _make_app_entry(name, source="start_app", target=app_id)
                 if entry is None:
                     continue
-                key = ("start_app", entry.norm_name)
+                key = ("start_app", entry.norm_name, app_id.casefold())
                 if key not in seen_keys:
                     seen_keys.add(key)
                     entries.append(entry)
@@ -1709,12 +2004,17 @@ class Win32OSActionExecutor:
             self._app_entries = tuple(entries)
             return self._app_entries
 
-    def _find_best_app_match(self, norm_query: str) -> _AppEntry | None:
+    def _find_matching_apps(
+        self,
+        norm_query: str,
+        *,
+        include_invalid: bool = False,
+    ) -> list[_AppEntry]:
         if not norm_query:
-            return None
+            return []
         entries = self._get_app_entries()
         if not entries:
-            return None
+            return []
 
         candidate_queries: list[str] = []
         expanded = SPOKEN_APP_NICKNAMES.get(norm_query)
@@ -1723,25 +2023,47 @@ class Win32OSActionExecutor:
         if norm_query not in candidate_queries:
             candidate_queries.append(norm_query)
 
-        best_score: tuple[int, float, int, int, int, str] | None = None
-        best_entry: _AppEntry | None = None
+        ScoreKey = tuple[int, float, int, int, tuple[int, int, int, int], int, str]
+        scored_by_idx: dict[int, tuple[ScoreKey, _AppEntry]] = {}
 
         for q_idx, query in enumerate(candidate_queries):
             q_tokens = tuple(query.split())
             q_token_set = set(q_tokens)
+            query_has_version = any(ch.isdigit() for ch in query)
 
-            for entry in entries:
+            for idx, entry in enumerate(entries):
                 source_rank = 0 if entry.source == "shortcut" else 1
-                score: tuple[int, float, int, int, int, str] | None = None
+                if query_has_version:
+                    effective_name = entry.norm_name
+                    effective_tokens = entry.tokens
+                    version_tuple: tuple[int, ...] = ()
+                    version_key = (0, 0, 0, 0)
+                else:
+                    effective_name, version_tuple = _split_base_and_version(entry.norm_name)
+                    effective_tokens = tuple(effective_name.split())
+                    version_key = _neg_version_key(version_tuple)
 
-                # Tier 1: Exact normalized display name match
+                score: ScoreKey | None = None
+
+                # Tier 1: Exact normalized display name match (or versioned exact base match)
                 if entry.norm_name == query:
                     score = (
                         1,
                         0.0,
                         q_idx,
+                        len(effective_name),
+                        version_key,
                         source_rank,
-                        len(entry.norm_name),
+                        entry.norm_name,
+                    )
+                elif not query_has_version and version_tuple and effective_name == query:
+                    score = (
+                        1,
+                        0.5,
+                        q_idx,
+                        len(effective_name),
+                        version_key,
+                        source_rank,
                         entry.norm_name,
                     )
                 # Tier 2: Acronym match or normalized prefix match
@@ -1750,59 +2072,112 @@ class Win32OSActionExecutor:
                         2,
                         0.0,
                         q_idx,
+                        len(effective_name),
+                        version_key,
                         source_rank,
-                        len(entry.norm_name),
                         entry.norm_name,
                     )
-                elif entry.norm_name.startswith(query):
-                    prefix_rank = 1.0 if entry.norm_name.startswith(f"{query} ") else 2.0
+                elif effective_name.startswith(query) or entry.norm_name.startswith(query):
+                    if effective_name.startswith(f"{query} ") or entry.norm_name.startswith(
+                        f"{query} "
+                    ):
+                        prefix_rank = 1.0
+                    else:
+                        prefix_rank = 2.0
                     score = (
                         2,
                         prefix_rank,
                         q_idx,
+                        len(effective_name),
+                        version_key,
                         source_rank,
-                        len(entry.norm_name),
                         entry.norm_name,
                     )
                 # Tier 3: All query tokens present in candidate name tokens
-                elif q_token_set and q_token_set.issubset(entry.tokens):
-                    extra_tokens = float(len(entry.tokens) - len(q_token_set))
+                elif q_token_set and (
+                    q_token_set.issubset(effective_tokens) or q_token_set.issubset(entry.tokens)
+                ):
+                    ref_tokens = (
+                        effective_tokens if q_token_set.issubset(effective_tokens) else entry.tokens
+                    )
+                    extra_tokens = float(len(ref_tokens) - len(q_token_set))
                     score = (
                         3,
                         extra_tokens,
                         q_idx,
+                        len(effective_name),
+                        version_key,
                         source_rank,
-                        len(entry.norm_name),
                         entry.norm_name,
                     )
-                # Tier 4: Substring match (prefer shortest candidate)
-                elif len(query) >= 2 and query in entry.norm_name:
+                # Tier 4: Substring match (prefer shortest base candidate, then newer version)
+                elif len(query) >= 2 and (query in effective_name or query in entry.norm_name):
                     score = (
                         4,
-                        float(len(entry.norm_name)),
+                        float(len(effective_name)),
                         q_idx,
+                        len(effective_name),
+                        version_key,
                         source_rank,
-                        len(entry.norm_name),
                         entry.norm_name,
                     )
-                # Tier 5: Fuzzy match (catches minor STT typos)
+                # Tier 5: Fuzzy match (catches minor STT typos without penalizing longer version)
                 elif len(query) >= 3:
                     ratio = difflib.SequenceMatcher(None, query, entry.norm_name).ratio()
+                    if not query_has_version and effective_name != entry.norm_name:
+                        ratio = max(
+                            ratio,
+                            difflib.SequenceMatcher(None, query, effective_name).ratio(),
+                        )
                     if ratio >= FUZZY_APP_MATCH_THRESHOLD:
                         score = (
                             5,
                             -ratio,
                             q_idx,
+                            len(effective_name),
+                            version_key,
                             source_rank,
-                            len(entry.norm_name),
                             entry.norm_name,
                         )
 
-                if score is not None and (best_score is None or score < best_score):
-                    best_score = score
-                    best_entry = entry
+                if score is not None:
+                    prev = scored_by_idx.get(idx)
+                    if prev is None or score < prev[0]:
+                        scored_by_idx[idx] = (score, entry)
 
-        return best_entry
+        sorted_items = sorted(scored_by_idx.values(), key=lambda item: item[0])
+        if not sorted_items:
+            return []
+
+        best_overall_tier = sorted_items[0][0][0]
+        if include_invalid:
+            return [entry for _score, entry in sorted_items]
+
+        valid_items: list[tuple[ScoreKey, _AppEntry]] = []
+        for score_key, entry in sorted_items:
+            # Never fall back to loose substring/fuzzy matches (Tier 4-5) when a strong
+            # exact/prefix/token match (Tier 1-3) existed, even if that entry was uninstalled.
+            if best_overall_tier <= 3 and score_key[0] >= 4:
+                break
+            if self._is_entry_target_valid(entry):
+                valid_items.append((score_key, entry))
+            else:
+                logger.info(
+                    "Skipping broken app entry %r (source=%s, target=%s).",
+                    entry.display_name,
+                    entry.source,
+                    entry.target,
+                )
+
+        if not valid_items:
+            return []
+
+        best_valid_tier = valid_items[0][0][0]
+        return [entry for score_key, entry in valid_items if score_key[0] == best_valid_tier]
+
+    def _find_best_app_match(self, norm_query: str) -> _AppEntry | None:
+        matches = self._find_matching_apps(norm_query)
+        return matches[0] if matches else None
 
     def _launch_app_entry(self, entry: _AppEntry) -> OSActionResult:
         if entry.source == "start_app":
@@ -1870,7 +2245,19 @@ class Win32OSActionExecutor:
         # 1. Direct curated system aliases (calc, notepad, explorer, ms-settings:, powershell, ...)
         direct_target = DIRECT_APP_ALIASES.get(norm_query)
         if direct_target is not None:
-            self._launch_target(direct_target)
+            try:
+                self._launch_target(direct_target)
+            except OSError as exc:
+                logger.warning(
+                    "Failed launching direct alias %r (%s): %s",
+                    clean_raw,
+                    direct_target,
+                    exc,
+                )
+                return OSActionResult(
+                    ok=False,
+                    message=_format_open_app_os_error(clean_raw, exc),
+                )
             return OSActionResult(
                 ok=True,
                 message=f"Abriendo {clean_raw}.",
@@ -1878,9 +2265,37 @@ class Win32OSActionExecutor:
             )
 
         # 2. Ranked match across Start Menu + Desktop .lnk shortcuts and Windows StartApps
-        matched_entry = self._find_best_app_match(norm_query)
-        if matched_entry is not None:
-            return self._launch_app_entry(matched_entry)
+        #    Skip broken targets and fall through to next valid candidate on OSError/WinError 1223.
+        matched_entries = self._find_matching_apps(norm_query)
+        if matched_entries:
+            seen_targets: set[tuple[str, str]] = set()
+            attempts = 0
+            last_os_error: OSError | None = None
+            for candidate in matched_entries:
+                dedup_key = self._resolve_entry_dedup_key(candidate)
+                if dedup_key in seen_targets:
+                    continue
+                seen_targets.add(dedup_key)
+                attempts += 1
+                try:
+                    return self._launch_app_entry(candidate)
+                except OSError as exc:
+                    last_os_error = exc
+                    logger.warning(
+                        "Failed launching app candidate %r (source=%s, target=%s): %s",
+                        candidate.display_name,
+                        candidate.source,
+                        candidate.target,
+                        exc,
+                    )
+                if attempts >= _MAX_OPEN_APP_LAUNCH_ATTEMPTS:
+                    break
+
+            if last_os_error is not None:
+                return OSActionResult(
+                    ok=False,
+                    message=_format_open_app_os_error(clean_raw, last_os_error),
+                )
 
         # 3. Fallback to popular app aliases (URIs / executables) or safe PATH lookup
         expanded_query = SPOKEN_APP_NICKNAMES.get(norm_query, norm_query)
@@ -1889,7 +2304,19 @@ class Win32OSActionExecutor:
             _, fallback_target = popular
             is_uri = bool(_URI_SCHEME_RE.match(fallback_target.lower()))
             if is_uri or self._custom_popen_injected or self._which_fn(fallback_target):
-                self._launch_target(fallback_target)
+                try:
+                    self._launch_target(fallback_target)
+                except OSError as exc:
+                    logger.warning(
+                        "Failed launching popular alias %r (%s): %s",
+                        clean_raw,
+                        fallback_target,
+                        exc,
+                    )
+                    return OSActionResult(
+                        ok=False,
+                        message=_format_open_app_os_error(clean_raw, exc),
+                    )
                 return OSActionResult(
                     ok=True,
                     message=f"Abriendo {clean_raw}.",
@@ -1900,7 +2327,19 @@ class Win32OSActionExecutor:
         if _SAFE_EXE_TOKEN_RE.match(token):
             found = self._which_fn(f"{token}.exe") or self._which_fn(token)
             if found:
-                self._popen_fn([found])
+                try:
+                    self._popen_fn([found])
+                except OSError as exc:
+                    logger.warning(
+                        "Failed launching PATH executable %r (%s): %s",
+                        clean_raw,
+                        found,
+                        exc,
+                    )
+                    return OSActionResult(
+                        ok=False,
+                        message=_format_open_app_os_error(clean_raw, exc),
+                    )
                 return OSActionResult(
                     ok=True,
                     message=f"Abriendo {clean_raw}.",

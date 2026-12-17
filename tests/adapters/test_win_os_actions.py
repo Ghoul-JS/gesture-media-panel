@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import struct
 import subprocess
 import threading
 from datetime import datetime
@@ -47,7 +48,10 @@ from gesture_media_panel.adapters.windows.win_os_actions import (
     NullOSActionExecutor,
     Win32OSActionExecutor,
     WindowInfo,
+    _AppEntry,
     _default_load_start_apps,
+    _is_app_entry_target_valid,
+    _parse_lnk_target_fast,
 )
 from gesture_media_panel.ports.os_control import OSActionExecutorPort, OSActionResult
 
@@ -278,7 +282,16 @@ def test_open_app_league_of_legends_exact_acronym_nickname_and_fuzzy(tmp_path: P
     assert popen_calls[-1] == ["explorer.exe", r"shell:AppsFolder\Rockstar\GTA"]
 
 
-def test_open_app_steam_ignores_http_support_center_and_uninstallers(tmp_path: Path) -> None:
+def test_open_app_steam_ignores_http_support_center_and_uninstallers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pf86 = tmp_path / "PF86"
+    steam_exe = pf86 / "Steam" / "steam.exe"
+    steam_exe.parent.mkdir(parents=True)
+    steam_exe.write_bytes(b"MZ")
+    monkeypatch.setenv("ProgramFiles(x86)", str(pf86))
+
     popen_calls: list[list[str]] = []
     start_apps = [
         ("Steam Support Center", "http://support.steampowered.com/"),
@@ -1671,3 +1684,259 @@ def test_play_media_youtube_autoplay_and_fallbacks() -> None:
     assert res_offline.ok is True
     assert opened_urls[-1] == "https://www.youtube.com/results?search_query=Holy+Wars"
     assert res_offline.data["autoplay_fallback"] is True
+
+
+# ---------------------------------------------------------------------------
+# open_app target validation, version-aware ranking, fallback & friendly errors
+# ---------------------------------------------------------------------------
+
+
+def _build_synthetic_lnk(target_path: str) -> bytes:
+    """Build a minimal valid MS-SHLLINK (.lnk) binary containing a Unicode LinkInfo target."""
+    clsid = b"\x01\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46"
+    flags = 0x00000002  # HasLinkInfo
+    header = struct.pack("<I", 0x4C) + clsid + struct.pack("<I", flags) + (b"\x00" * 52)
+    assert len(header) == 76
+
+    li_hdr_size = 0x24
+    ansi_bytes = target_path.encode("cp1252", errors="replace") + b"\x00"
+    cps_ansi = b"\x00"
+    uni_bytes = target_path.encode("utf-16-le") + b"\x00\x00"
+    cps_uni = b"\x00\x00"
+
+    lbp_off = li_hdr_size
+    cps_off = lbp_off + len(ansi_bytes)
+    lbp_u_off = cps_off + len(cps_ansi)
+    cps_u_off = lbp_u_off + len(uni_bytes)
+    li_size = cps_u_off + len(cps_uni)
+
+    link_info = (
+        struct.pack(
+            "<9I",
+            li_size,
+            li_hdr_size,
+            0x01,  # VolumeIDAndLocalBasePath
+            0,  # VolumeIDOffset
+            lbp_off,
+            0,  # CommonNetworkRelativeLinkOffset
+            cps_off,
+            lbp_u_off,
+            cps_u_off,
+        )
+        + ansi_bytes
+        + cps_ansi
+        + uni_bytes
+        + cps_uni
+    )
+    return header + link_info
+
+
+def _make_winerror(code: int, message: str) -> OSError:
+    exc = OSError(message)
+    exc.winerror = code  # type: ignore[attr-defined]
+    return exc
+
+
+def test_open_app_skips_dead_lnk_in_favor_of_valid_fl_studio_2024(tmp_path: Path) -> None:
+    programs = tmp_path / "Programs"
+    programs.mkdir()
+
+    missing_exe = tmp_path / "Image-Line" / "FL Studio 20" / "FL64.exe"
+    valid_exe = tmp_path / "Image-Line" / "FL Studio 2024" / "FL64.exe"
+    valid_exe.parent.mkdir(parents=True)
+    valid_exe.write_bytes(b"MZ")
+
+    dead_lnk = programs / "FL Studio 20.lnk"
+    dead_lnk.write_bytes(_build_synthetic_lnk(str(missing_exe)))
+    valid_lnk = programs / "FL Studio 2024.lnk"
+    valid_lnk.write_bytes(_build_synthetic_lnk(str(valid_exe)))
+
+    assert _parse_lnk_target_fast(dead_lnk) == str(missing_exe)
+    assert _parse_lnk_target_fast(valid_lnk) == str(valid_exe)
+
+    started: list[str] = []
+    executor = Win32OSActionExecutor(
+        startfile_fn=started.append,
+        popen_fn=lambda _cmd, **_kw: None,
+        start_menu_dirs=[programs],
+        which_fn=lambda _name: None,
+    )
+
+    res = executor.execute_tool("open_app", {"app_name": "FL Studio"})
+    assert res.ok is True
+    assert res.message == "Abriendo FL Studio 2024."
+    assert Path(started[-1]) == valid_lnk
+
+
+def test_open_app_skips_stale_known_folder_startapp_and_picks_valid_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pf = tmp_path / "Program Files"
+    valid_exe = pf / "Image-Line" / "FL Studio 2024" / "FL64.exe"
+    valid_exe.parent.mkdir(parents=True)
+    valid_exe.write_bytes(b"MZ")
+    monkeypatch.setenv("ProgramFiles", str(pf))
+
+    stale_app_id = r"{6D809377-6AF0-444B-8957-A3773F02200E}\Image-Line\FL Studio 20\FL64.exe"
+    valid_app_id = r"{6D809377-6AF0-444B-8957-A3773F02200E}\Image-Line\FL Studio 2024\FL64.exe"
+    uwp_app_id = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
+
+    stale_entry = _AppEntry(
+        "FL Studio 20",
+        "fl studio 20",
+        ("fl", "studio", "20"),
+        "fs2",
+        "start_app",
+        stale_app_id,
+    )
+    valid_entry = _AppEntry(
+        "FL Studio 2024",
+        "fl studio 2024",
+        ("fl", "studio", "2024"),
+        "fs2",
+        "start_app",
+        valid_app_id,
+    )
+    assert _is_app_entry_target_valid(stale_entry) is False
+    assert _is_app_entry_target_valid(valid_entry) is True
+    assert (
+        _is_app_entry_target_valid(
+            _AppEntry("Spotify", "spotify", ("spotify",), "", "start_app", uwp_app_id)
+        )
+        is True
+    )
+
+    popen_calls: list[list[str]] = []
+    executor = Win32OSActionExecutor(
+        popen_fn=lambda cmd, **_kw: popen_calls.append(list(cmd)),
+        start_menu_dirs=[tmp_path],
+        start_apps_loader_fn=lambda: [
+            ("FL Studio 20", stale_app_id),
+            ("FL Studio 2024", valid_app_id),
+            ("Spotify", uwp_app_id),
+        ],
+        which_fn=lambda _name: None,
+    )
+
+    res = executor.execute_tool("open_app", {"app_name": "FL Studio"})
+    assert res.ok is True
+    assert res.message == "Abriendo FL Studio 2024."
+    assert popen_calls[-1] == ["explorer.exe", f"shell:AppsFolder\\{valid_app_id}"]
+
+
+def test_open_app_version_aware_ranking_prefers_newer_unless_explicit(tmp_path: Path) -> None:
+    programs = tmp_path / "Programs"
+    programs.mkdir()
+
+    exe_20 = tmp_path / "FL20" / "FL64.exe"
+    exe_20.parent.mkdir(parents=True)
+    exe_20.write_bytes(b"MZ")
+    exe_2024 = tmp_path / "FL2024" / "FL64.exe"
+    exe_2024.parent.mkdir(parents=True)
+    exe_2024.write_bytes(b"MZ")
+
+    lnk_20 = programs / "FL Studio 20.lnk"
+    lnk_20.write_bytes(_build_synthetic_lnk(str(exe_20)))
+    lnk_2024 = programs / "FL Studio 2024.lnk"
+    lnk_2024.write_bytes(_build_synthetic_lnk(str(exe_2024)))
+
+    started: list[str] = []
+    executor = Win32OSActionExecutor(
+        startfile_fn=started.append,
+        popen_fn=lambda _cmd, **_kw: None,
+        start_menu_dirs=[programs],
+        which_fn=lambda _name: None,
+    )
+
+    # Generic query without version -> prefers newer numeric version (2024 > 20)
+    res_generic = executor.execute_tool("open_app", {"app_name": "FL Studio"})
+    assert res_generic.ok is True
+    assert res_generic.message == "Abriendo FL Studio 2024."
+    assert Path(started[-1]) == lnk_2024
+
+    # Explicit version query -> respects "FL Studio 20"
+    res_explicit = executor.execute_tool("open_app", {"app_name": "FL Studio 20"})
+    assert res_explicit.ok is True
+    assert res_explicit.message == "Abriendo FL Studio 20."
+    assert Path(started[-1]) == lnk_20
+
+
+def test_open_app_multi_candidate_fallback_on_winerror_1223(tmp_path: Path) -> None:
+    programs = tmp_path / "Programs"
+    programs.mkdir()
+    fl_lnk = programs / "FL Studio 2024.lnk"
+    fl_lnk.write_bytes(b"lnk")  # opaque shortcut -> passes validation, fails at launch time
+
+    startfile_attempts: list[str] = []
+    popen_calls: list[list[str]] = []
+
+    def failing_startfile(target: str) -> None:
+        startfile_attempts.append(target)
+        raise _make_winerror(1223, "El usuario ha cancelado la operación")
+
+    executor = Win32OSActionExecutor(
+        startfile_fn=failing_startfile,
+        popen_fn=lambda cmd, **_kw: popen_calls.append(list(cmd)),
+        start_menu_dirs=[programs],
+        start_apps_loader_fn=lambda: [
+            ("FL Studio 2024", "ImageLine.FLStudio2024!App"),
+        ],
+        which_fn=lambda _name: None,
+    )
+
+    res = executor.execute_tool("open_app", {"app_name": "FL Studio"})
+    assert res.ok is True
+    assert res.message == "Abriendo FL Studio 2024."
+    assert len(startfile_attempts) == 1
+    assert popen_calls[-1] == ["explorer.exe", r"shell:AppsFolder\ImageLine.FLStudio2024!App"]
+
+
+def test_open_app_all_candidates_fail_returns_friendly_spanish_errors(tmp_path: Path) -> None:
+    programs = tmp_path / "Programs"
+    programs.mkdir()
+    (programs / "FL Studio 2024.lnk").write_bytes(b"lnk")
+
+    # Case 1: WinError 1223
+    exec_1223 = Win32OSActionExecutor(
+        startfile_fn=lambda _t: (_ for _ in ()).throw(
+            _make_winerror(1223, "El usuario ha cancelado la operación")
+        ),
+        popen_fn=lambda _cmd, **_kw: None,
+        start_menu_dirs=[programs],
+        which_fn=lambda _name: None,
+    )
+    res_1223 = exec_1223.execute_tool("open_app", {"app_name": "FL Studio"})
+    assert res_1223.ok is False
+    assert (
+        res_1223.message
+        == "No se pudo abrir FL Studio: el acceso directo no es válido "
+        "o se canceló el permiso de administrador."
+    )
+    assert "WinError" not in res_1223.message
+    assert "open_app failed" not in res_1223.message
+
+    # Case 2: FileNotFoundError / WinError 2
+    exec_fnf = Win32OSActionExecutor(
+        startfile_fn=lambda _t: (_ for _ in ()).throw(FileNotFoundError("missing")),
+        popen_fn=lambda _cmd, **_kw: None,
+        start_menu_dirs=[programs],
+        which_fn=lambda _name: None,
+    )
+    res_fnf = exec_fnf.execute_tool("open_app", {"app_name": "FL Studio"})
+    assert res_fnf.ok is False
+    assert (
+        res_fnf.message
+        == "No encontré el ejecutable de FL Studio (puede que haya sido desinstalada)."
+    )
+
+    # Case 3: Generic OSError
+    exec_generic = Win32OSActionExecutor(
+        startfile_fn=lambda _t: (_ for _ in ()).throw(OSError("access error")),
+        popen_fn=lambda _cmd, **_kw: None,
+        start_menu_dirs=[programs],
+        which_fn=lambda _name: None,
+    )
+    res_generic = exec_generic.execute_tool("open_app", {"app_name": "FL Studio"})
+    assert res_generic.ok is False
+    assert res_generic.message == "No se pudo abrir FL Studio en este momento."

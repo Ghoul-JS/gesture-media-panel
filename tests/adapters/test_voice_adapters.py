@@ -22,6 +22,7 @@ import pytest
 from gesture_media_panel.adapters.voice import stt_worker
 from gesture_media_panel.adapters.voice.faster_whisper_stt import (
     DEFAULT_WHISPER_INITIAL_PROMPT,
+    DEFAULT_WORKER_STARTUP_TIMEOUT_S,
     FasterWhisperSTT,
     NullSpeechToText,
     create_speech_to_text,
@@ -365,6 +366,24 @@ def test_faster_whisper_stt_lazy_init_segment_joining_and_empty_short_circuit(
 
     stt.unload()
     assert stt.is_loaded is False
+
+
+def test_faster_whisper_stt_default_and_custom_startup_timeout() -> None:
+    assert float(DEFAULT_WORKER_STARTUP_TIMEOUT_S) == pytest.approx(180.0)
+
+    default_stt = FasterWhisperSTT()
+    assert default_stt._startup_timeout_s == pytest.approx(180.0)
+
+    custom_stt = FasterWhisperSTT(startup_timeout_s=4.5)
+    assert custom_stt._startup_timeout_s == pytest.approx(4.5)
+
+    factory_stt = create_speech_to_text(
+        "tiny",
+        model_factory=lambda *_args: object(),
+        startup_timeout_s=7.25,
+    )
+    assert isinstance(factory_stt, FasterWhisperSTT)
+    assert factory_stt._startup_timeout_s == pytest.approx(7.25)
 
 
 def test_faster_whisper_stt_handles_inference_errors_and_null_stt() -> None:

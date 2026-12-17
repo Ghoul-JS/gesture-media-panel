@@ -1047,12 +1047,19 @@ def test_voice_endpoints_happy_path_hot_config_and_validation(tmp_path: Path) ->
     client = TestClient(app)
     valid_headers = {"Origin": "http://127.0.0.1:8765"}
 
-    # GET /api/status includes live voice status
+    # GET /api/status includes live voice status (ready out-of-the-box by default)
     st = client.get("/api/status").json()
     assert "voice" in st
-    assert st["voice"]["state"] == "OFF"
+    assert st["voice"]["enabled"] is True
+    assert st["voice"]["state"] == "IDLE"
 
-    # Hot-apply voice config via PUT /api/config
+    # Hot-disable voice via PUT /api/config -> transitions to OFF
+    disable_resp = client.put("/api/config", json={"voice": {"enabled": False}})
+    assert disable_resp.status_code == 200
+    assert repo.load().voice.enabled is False
+    assert client.get("/api/voice/status").json()["state"] == "OFF"
+
+    # Hot-apply voice config via PUT /api/config -> re-enables and applies new settings
     cfg_resp = client.put(
         "/api/config",
         json={
@@ -1067,7 +1074,7 @@ def test_voice_endpoints_happy_path_hot_config_and_validation(tmp_path: Path) ->
         },
     )
     assert cfg_resp.status_code == 200
-    assert len(voice.config_updates) == 1
+    assert len(voice.config_updates) == 2
     assert repo.load().voice.enabled is True
     assert repo.load().voice.ptt_hotkey == "ctrl+shift+v"
     assert client.get("/api/voice/status").json()["state"] == "IDLE"
@@ -1334,22 +1341,22 @@ def test_unified_mode_endpoints_all_four_modes_and_origin_guard(tmp_path: Path) 
     client = TestClient(app)
     valid_headers = {"Origin": "http://127.0.0.1:8765"}
 
-    # Initial state: camera active, voice disabled -> "gestures"
+    # Initial state: camera active, voice enabled out-of-the-box -> "both"
     initial_mode = client.get("/api/mode")
     assert initial_mode.status_code == 200
     assert initial_mode.json() == {
-        "mode": "gestures",
+        "mode": "both",
         "camera_paused": False,
-        "voice_enabled": False,
+        "voice_enabled": True,
     }
-    assert client.get("/api/status").json()["mode"] == "gestures"
+    assert client.get("/api/status").json()["mode"] == "both"
 
-    # Switch to all 4 unified modes
+    # Switch to all 4 unified modes (toggling voice OFF and back ON)
     cases = [
+        ("gestures", False, False),
+        ("paused", True, False),
         ("voice", True, True),
         ("both", False, True),
-        ("paused", True, False),
-        ("gestures", False, False),
     ]
     for target_mode, expected_cam_paused, expected_voice_enabled in cases:
         resp = client.post("/api/mode", json={"mode": target_mode}, headers=valid_headers)
