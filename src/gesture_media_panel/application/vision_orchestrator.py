@@ -304,16 +304,37 @@ class VisionOrchestrator:
 
     def resume(self) -> None:
         """Resume camera capture cleanly with reset smoothers and zeroed backoff."""
+        wakeup = True
         with self._lock:
-            self._paused = False
-            self._consecutive_read_failures = 0
-            self._backoff_index = 0
-            self._next_retry_at_s = None
-            self._model_missing_announced = False
-            self._scheduler.set_paused(False)
-            self._scheduler.reset()
-            self._fsm.disable()
-        self._wakeup_event.set()
+            if (
+                not self._paused
+                and self._vision_source.is_running
+                and self._health == SystemHealthState.OK
+            ):
+                if self._fsm.state == FSMState.DISABLED:
+                    self._fsm.enable()
+                else:
+                    wakeup = False
+            else:
+                was_paused = self._paused
+                self._paused = False
+                self._consecutive_read_failures = 0
+                self._backoff_index = 0
+                self._next_retry_at_s = None
+                self._model_missing_announced = False
+                self._scheduler.set_paused(False)
+                self._scheduler.reset()
+                if self._vision_source.is_running and self._health in (
+                    SystemHealthState.OK,
+                    SystemHealthState.PAUSED,
+                ):
+                    self._health = SystemHealthState.OK
+                    if self._fsm.state == FSMState.DISABLED:
+                        self._fsm.enable()
+                elif was_paused or self._health != SystemHealthState.OK:
+                    self._fsm.disable()
+        if wakeup:
+            self._wakeup_event.set()
 
     def toggle_pause(self) -> bool:
         """Toggle pause/resume and return new camera_enabled state."""
@@ -583,6 +604,31 @@ class VisionOrchestrator:
                         message="Camera active.",
                         recoverable=True,
                     )
+
+        # Enforce invariant: a running, unpaused camera outside error recovery must
+        # never stay in PAUSED health or DISABLED FSM state (e.g. rapid pause->resume).
+        if not paused and self._vision_source.is_running and not recovering_from_error:
+            announce_ok = False
+            re_enabled_fsm = False
+            with self._lock:
+                if self._health == SystemHealthState.PAUSED:
+                    self._health = SystemHealthState.OK
+                if self._health == SystemHealthState.OK:
+                    if self._fsm.state == FSMState.DISABLED:
+                        self._fsm.enable()
+                        re_enabled_fsm = True
+                    if self._last_announced_health != SystemHealthState.OK:
+                        self._last_announced_health = SystemHealthState.OK
+                        announce_ok = True
+            if announce_ok:
+                self._publish_status(
+                    health=SystemHealthState.OK,
+                    code="OK",
+                    message="Camera active.",
+                    recoverable=True,
+                )
+            elif re_enabled_fsm:
+                self._publish_snapshot(health=SystemHealthState.OK)
 
         # 4. Capture, infer, process FSM (always including hand_present=False), dispatch, publish
         iter_start_s = self._clock_s()

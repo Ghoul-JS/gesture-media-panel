@@ -233,6 +233,8 @@ def _set_camera_active(ctx: WebServerContext, active: bool) -> None:
     orch = ctx.vision_orchestrator
     if orch is None:
         return
+    if bool(_is_camera_paused(ctx)) != active:
+        return
     if active:
         resume_camera = getattr(orch, "resume_camera", None)
         if callable(resume_camera):
@@ -496,7 +498,12 @@ class WebServerContext:
         if enabled is None:
             new_state = bool(self.vision_orchestrator.toggle_pause())
         elif enabled:
-            self.vision_orchestrator.resume()
+            if (
+                not self.is_camera_enabled()
+                or self.current_health() != SystemHealthState.OK
+                or self.current_fsm_state() == FSMState.DISABLED
+            ):
+                self.vision_orchestrator.resume()
             new_state = True
         else:
             self.vision_orchestrator.pause()
@@ -735,7 +742,8 @@ def create_web_app(
 
         want_camera = mode in ("gestures", "both")
         want_voice = mode in ("voice", "both")
-        _set_camera_active(ctx, want_camera)
+        if bool(_is_camera_paused(ctx)) == want_camera:
+            _set_camera_active(ctx, want_camera)
 
         cfg = ctx.config
         if bool(cfg.voice.enabled) != want_voice:

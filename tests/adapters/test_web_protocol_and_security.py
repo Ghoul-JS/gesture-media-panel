@@ -1520,3 +1520,126 @@ def test_updates_status_and_check_endpoints_with_origin_guard(tmp_path: Path) ->
 
     # Subsequent GET reflects cached status
     assert client.get("/api/updates/status").json() == body
+
+
+def test_post_mode_between_camera_active_modes_keeps_real_fsm_active(
+    tmp_path: Path,
+    fake_clock: Any,
+) -> None:
+    from fixtures.hand_landmarks import make_hand_frame, make_open_palm
+    from gesture_media_panel.application.vision_orchestrator import VisionOrchestrator
+    from gesture_media_panel.domain.models import CameraConfig
+    from gesture_media_panel.ports.vision import CapturedVisionFrame
+
+    class _InlineVisionSource:
+        def __init__(self) -> None:
+            self._running = False
+            self.next_frames: list[CapturedVisionFrame] = []
+            self._fid = 0
+
+        @property
+        def is_running(self) -> bool:
+            return self._running
+
+        def start(self, config: CameraConfig) -> None:
+            self._running = True
+
+        def stop(self) -> None:
+            self._running = False
+
+        def close(self) -> None:
+            self._running = False
+
+        def update_config(self, config: CameraConfig) -> None:
+            return None
+
+        def read_hand_frame(self, *, encode_preview_jpeg: bool = False) -> CapturedVisionFrame:
+            if self.next_frames:
+                return self.next_frames.pop(0)
+            self._fid += 1
+            return CapturedVisionFrame(
+                hand_frame=make_hand_frame(
+                    None,
+                    timestamp_ms=fake_clock.monotonic_ms(),
+                    frame_id=self._fid,
+                ),
+                preview_jpeg=None,
+            )
+
+    repo = JsonConfigRepository(config_path=tmp_path / "config.json")
+    cfg = AppConfig()
+    repo.save(cfg)
+    hub = TelemetryHub()
+    audio = FakeAudioController()
+    dispatcher = FakeCommandDispatcher(audio)
+    source = _InlineVisionSource()
+    orch = VisionOrchestrator(
+        vision_source=source,
+        config=cfg,
+        audio_controller=audio,
+        event_publisher=hub,
+        clock_s=fake_clock.monotonic,
+    )
+
+    # Spy on resume() calls to verify POST /api/mode guards redundant camera toggles
+    resume_calls = 0
+    real_resume = orch.resume
+
+    def _tracked_resume() -> None:
+        nonlocal resume_calls
+        resume_calls += 1
+        real_resume()
+
+    orch.resume = _tracked_resume  # type: ignore[method-assign]
+
+    # Open camera so it is running, health=OK, fsm_state=IDLE
+    orch.run_once()
+    assert source.is_running is True
+    assert orch.health == SystemHealthState.OK
+    assert orch.fsm_state == FSMState.IDLE
+
+    app = create_web_app(
+        config_repository=repo,
+        telemetry_hub=hub,
+        vision_orchestrator=orch,
+        audio_controller=audio,
+        command_dispatcher=dispatcher,
+        voice_orchestrator=FakeVoiceOrchestrator(),
+        now_playing_provider=FakeNowPlayingProvider(),
+        extension_registry=ExtensionRegistry(),
+        initial_config=cfg,
+        port=8765,
+        mjpeg_frame_timeout_s=0.1,
+    )
+    client = TestClient(app)
+    headers = {"Origin": "http://127.0.0.1:8765"}
+
+    # Transition "both" -> "gestures" -> "both" -> "both" while camera is active
+    for target_mode in ("gestures", "both", "gestures", "both", "both"):
+        resp = client.post("/api/mode", json={"mode": target_mode}, headers=headers)
+        assert resp.status_code == 200
+        assert resp.json()["mode"] == target_mode
+        assert resp.json()["camera_paused"] is False
+        assert orch.health == SystemHealthState.OK
+        assert orch.fsm_state == FSMState.IDLE
+        assert orch.fsm_state != FSMState.DISABLED
+
+    # Guard prevented redundant camera resume calls during camera-active mode switches
+    assert resume_calls == 0
+
+    # Explicit redundant POST /api/camera/resume also keeps camera healthy & FSM IDLE
+    resume_resp = client.post("/api/camera/resume")
+    assert resume_resp.status_code == 200
+    assert resume_resp.json()["health"] == "OK"
+    assert resume_resp.json()["fsm_state"] == "IDLE"
+
+    # Gestures still process normally after mode transitions
+    source.next_frames = [
+        CapturedVisionFrame(make_hand_frame(make_open_palm(), timestamp_ms=3000, frame_id=10)),
+        CapturedVisionFrame(make_hand_frame(make_open_palm(), timestamp_ms=3360, frame_id=11)),
+    ]
+    orch.run_once()
+    orch.run_once()
+    assert orch.health == SystemHealthState.OK
+    assert orch.fsm_state == FSMState.ARMED
+

@@ -611,3 +611,101 @@ def test_hot_update_config_propagates_to_vision_source_scheduler_and_fsm(fake_cl
     assert vision.update_config_calls == [updated.camera]
     assert orch.config.camera.mirror_x is False
     assert orch.scheduler.target_fps in (10, 25)
+
+
+def test_resume_while_running_and_ok_is_idempotent_and_preserves_fsm_state(fake_clock) -> None:
+    vision = _FakeVisionSource(fake_clock.monotonic_ms)
+    dispatcher = _SpyDispatcher()
+    publisher = _SpyPublisher()
+    orch = VisionOrchestrator(
+        vision_source=vision,
+        command_dispatcher=dispatcher,
+        event_publisher=publisher,
+        clock_s=fake_clock.monotonic,
+    )
+
+    # Boot camera cleanly into OK / IDLE
+    orch.run_once()
+    assert vision.is_running is True
+    assert orch.health == SystemHealthState.OK
+    assert orch.fsm_state == FSMState.IDLE
+
+    # Redundant resume() while running & OK must NOT lock FSM into DISABLED
+    orch.resume()
+    assert orch.health == SystemHealthState.OK
+    assert orch.fsm_state == FSMState.IDLE
+
+    # Arm FSM via OPEN_PALM (350 ms hold)
+    vision.next_frames = [
+        CapturedVisionFrame(make_hand_frame(make_open_palm(), timestamp_ms=1000, frame_id=1)),
+        CapturedVisionFrame(make_hand_frame(make_open_palm(), timestamp_ms=1360, frame_id=2)),
+        CapturedVisionFrame(make_hand_frame(make_victory_hand(), timestamp_ms=1400, frame_id=3)),
+        CapturedVisionFrame(make_hand_frame(make_victory_hand(), timestamp_ms=1660, frame_id=4)),
+    ]
+    orch.run_once()
+    orch.run_once()
+    assert orch.fsm_state == FSMState.ARMED
+
+    # Redundant resume() while ARMED must preserve active gesture state
+    orch.resume()
+    assert orch.health == SystemHealthState.OK
+    assert orch.fsm_state == FSMState.ARMED
+
+    # Subsequent hand frames continue processing and dispatch PLAY_PAUSE normally
+    orch.run_once()
+    orch.run_once()
+    assert any(
+        isinstance(ev, MediaCommandEvent) and ev.command == MediaCommand.PLAY_PAUSE
+        for ev in dispatcher.dispatched
+    )
+
+    # Invariant check: even if FSM were unexpectedly DISABLED while camera is running & OK,
+    # run_once() automatically re-enables it instead of leaving it stranded.
+    orch._fsm.disable()  # noqa: SLF001
+    assert orch.fsm_state == FSMState.DISABLED
+    fake_clock.advance_ms(100)
+    orch.run_once()
+    assert orch.health == SystemHealthState.OK
+    assert orch.fsm_state == FSMState.IDLE
+
+
+def test_rapid_pause_then_resume_before_camera_stops_recovers_health_and_fsm(fake_clock) -> None:
+    vision = _FakeVisionSource(fake_clock.monotonic_ms)
+    publisher = _SpyPublisher()
+    orch = VisionOrchestrator(
+        vision_source=vision,
+        event_publisher=publisher,
+        clock_s=fake_clock.monotonic,
+    )
+
+    # Start camera normally
+    orch.run_once()
+    assert vision.is_running is True
+    assert orch.health == SystemHealthState.OK
+    assert orch.fsm_state == FSMState.IDLE
+    starts_before = len(vision.start_calls)
+
+    # Rapid pause() -> resume() BEFORE run_once() can execute stop() on the camera
+    orch.pause()
+    assert vision.is_running is True
+    assert orch.health == SystemHealthState.PAUSED
+    assert orch.fsm_state == FSMState.DISABLED
+
+    orch.resume()
+    assert orch.is_paused is False
+    assert orch.health == SystemHealthState.OK
+    assert orch.fsm_state == FSMState.IDLE
+
+    # Next run_once() processes frames normally without being stuck in PAUSED or DISABLED
+    vision.next_frames = [
+        CapturedVisionFrame(make_hand_frame(make_open_palm(), timestamp_ms=2000, frame_id=10)),
+        CapturedVisionFrame(make_hand_frame(make_open_palm(), timestamp_ms=2360, frame_id=11)),
+    ]
+    orch.run_once()
+    orch.run_once()
+    assert orch.health == SystemHealthState.OK
+    assert orch.fsm_state == FSMState.ARMED
+    assert vision.is_running is True
+    assert len(vision.start_calls) == starts_before
+    assert vision.stop_calls == 0
+
